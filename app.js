@@ -1,0 +1,243 @@
+// CRM do escritório. Só código aqui: os dados ficam no Firestore, protegidos por login e por regra de acesso.
+import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
+import { getFirestore, collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
+import { lerPublicacoes } from './djen.js';
+
+// Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
+const app = initializeApp({
+  apiKey: 'AIzaSyDdNd1zCZ3EGA8TATImNP6iELd1gcAtBYc',
+  authDomain: 'crm-escritorio-4f6f6.firebaseapp.com',
+  projectId: 'crm-escritorio-4f6f6',
+  storageBucket: 'crm-escritorio-4f6f6.firebasestorage.app',
+  messagingSenderId: '1067444119393',
+  appId: '1:1067444119393:web:4599679b531ff667214720',
+});
+const auth = getAuth(app), db = getFirestore(app);
+const OABS = [{ numero: '518890', uf: 'SP' }];
+
+/* ---------- utilidades ---------- */
+const $ = s => document.querySelector(s);
+const E = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt() + ';');
+const iso = (n = 0) => { const d = new Date(); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+const br = s => s ? String(s).split('-').reverse().join('/') : '';
+const dias = s => Math.round((new Date(s + 'T12:00') - new Date(iso() + 'T12:00')) / 864e5);
+const R = v => v.toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+const dig = s => String(s || '').replace(/\D/g, '');
+const novoId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const MES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+const ETAPAS = ['Novo', 'Em triagem', 'Aguardando advogada', 'Consulta agendada', 'Consulta realizada', 'Contrato fechado'], FIM = ['Perdido', 'Não qualificado'];
+const AREAS = ['Previdenciário', 'Trabalhista', 'Família', 'Consumidor', 'Cível', 'Criminal', 'Outra'];
+const ORIG = ['Anúncio Meta', 'Direct Instagram', 'WhatsApp direto', 'Indicação', 'Google Ads', 'Site', 'Outro'];
+const SIT = ['Em andamento', 'Suspenso', 'Sentenciado', 'Em recurso', 'Arquivado'];
+const VISTAS = { inicio: 'Início', leads: 'Leads', whatsapp: 'WhatsApp', processos: 'Processos', movimentacoes: 'Movimentações', painel: 'Painel' };
+
+/* ---------- estado ---------- */
+const vazio = () => ({ leads: [], proc: [], mov: [], cfg: {}, pronto: new Set() });
+let S = vazio(), U = { f: {}, fl: '', fm: 'nao', lim: 60, sync: '' }, v = 'inicio', user = null, soltar = [], buscando = false;
+
+const ref = (c, id) => doc(db, c, String(id));
+const falha = e => { console.error(e); aviso(e && e.code === 'permission-denied' ? 'Sem permissão para gravar.' : 'Não consegui salvar. Confira a internet.'); };
+const grava = (p, ok) => p.then(() => ok && aviso(ok)).catch(falha);
+
+/* ---------- entrada ---------- */
+$('#entrar').onclick = async () => {
+  $('#lm').textContent = 'Abrindo a janela do Google...';
+  const g = new GoogleAuthProvider(); g.setCustomParameters({ prompt: 'select_account' });
+  try { await signInWithPopup(auth, g); } catch (e) {
+    $('#lm').textContent = e.code === 'auth/popup-blocked' ? 'O navegador bloqueou a janela do Google. Libere os pop-ups deste site e tente de novo.'
+      : e.code === 'auth/unauthorized-domain' ? 'Este endereço ainda não foi liberado no login.' : 'A entrada não foi concluída. Tente de novo.';
+  }
+};
+onAuthStateChanged(auth, u => {
+  soltar.forEach(f => f()); soltar = []; S = vazio(); user = u; $('#car').hidden = true;
+  if (!u) { $('#d').close(); return des(); }
+  $('#car').hidden = false;
+  const ouve = (col, campo) => onSnapshot(collection(db, col), q => {
+    S[campo] = q.docs.map(d => ({ ...d.data(), id: d.id })); chegou(campo);
+  }, negado);
+  soltar = [ouve('leads', 'leads'), ouve('processos', 'proc'), ouve('movimentacoes', 'mov'),
+    onSnapshot(ref('config', 'geral'), d => { S.cfg = d.data() || {}; chegou('cfg'); }, negado)];
+});
+function negado(e) {
+  if (!user) return;
+  if (e.code === 'permission-denied') { $('#lm').textContent = 'A conta ' + (user.email || '') + ' não tem acesso. Entre com a conta cadastrada.'; signOut(auth); }
+  else { console.error(e); aviso('Perdi a conexão com o banco. Recarregue a página.'); }
+}
+function chegou(k) {
+  const antes = S.pronto.size; S.pronto.add(k);
+  if (S.pronto.size < 4) return;
+  $('#car').hidden = true; des();
+  if (antes < 4) { const u = S.cfg.ultimaBusca; if (!u || Date.now() - new Date(u) > 3 * 36e5) buscar(false); }
+}
+
+/* ---------- busca no Comunica PJe ---------- */
+async function buscar(manual) {
+  if (buscando || !user) return; buscando = true;
+  const u = S.cfg.ultimaBusca, desde = u ? new Date(new Date(u) - 7 * 864e5).toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' }) : null;
+  const diz = t => { U.sync = t; const e = $('#sy'); if (e) e.textContent = t; };
+  try {
+    diz('Buscando publicações no Comunica PJe...');
+    const conhecidos = new Map(S.proc.map(p => [p.id, p]));
+    const { itens, faltou } = await lerPublicacoes(OABS, desde, {
+      sigilosos: S.proc.filter(p => p.sigilo).map(p => p.id), liberados: S.proc.filter(p => p.naoSigilo).map(p => p.id) });
+    const ja = new Map(S.mov.map(m => [m.id, m])), ops = [], novosP = new Map(); let novas = 0;
+    for (const i of itens) {
+      const id = String(i.id), pid = dig(i.processo), m = ja.get(id), p = conhecidos.get(pid);
+      if (!m) { novas++; ops.push([ref('movimentacoes', id), { p: pid, data: i.data, tribunal: i.tribunal, tipo: i.tipo, documento: i.documento, texto: i.texto, hash: i.hash, cancelada: i.cancelada, lida: dias(i.data) < -15 }]); }
+      else if (i.cancelada && !m.cancelada) ops.push([ref('movimentacoes', id), { cancelada: true, lida: false }]);
+      if (p && i.sigilo && !p.sigilo) { fechar(p.id).forEach(o => ops.push(o)); p.sigilo = true; }
+      if (!p) {
+        const n = novosP.get(pid) || { i, A: new Set(), P: new Set() }; if (i.data > n.i.data) n.i = i;
+        i.partes.forEach(x => n[x.polo] && n[x.polo].add(x.nome)); novosP.set(pid, n);
+      }
+    }
+    for (const [pid, n] of novosP) {
+      const base = { numero: n.i.processo, cliente: '', ativo: '', passivo: '', trib: '', mun: '', vara: '', tipo: '', area: '', sit: 'Em andamento', prazo: '', obs: '', sigilo: !!n.i.sigilo };
+      ops.push([ref('processos', pid), n.i.sigilo ? base : { ...base, ativo: [...n.A].join('; '), passivo: [...n.P].join('; '), trib: n.i.tribunal, mun: n.i.municipio, vara: n.i.orgao, tipo: n.i.classe, area: n.i.area }]);
+    }
+    for (let k = 0; k < ops.length; k += 400) { diz('Gravando ' + Math.min(k + 400, ops.length) + ' de ' + ops.length + '...'); const b = writeBatch(db); ops.slice(k, k + 400).forEach(([r, d]) => b.set(r, d, { merge: true })); await b.commit(); }
+    if (!faltou) await setDoc(ref('config', 'geral'), { ultimaBusca: new Date().toISOString() }, { merge: true });
+    diz(faltou ? faltou + ' publicações não vieram. Busque de novo.' : novas ? novas + (novas === 1 ? ' publicação nova.' : ' publicações novas.') : 'Nenhuma publicação nova.');
+    if (manual || novas) aviso(U.sync);
+  } catch (e) { console.error(e); diz('Não consegui buscar: ' + (e.message || 'tente de novo em alguns minutos') + '.'); if (manual) aviso(U.sync); }
+  finally { buscando = false; }
+}
+/** Gravações que deixam um processo só com a movimentação. */
+function fechar(pid) {
+  return [[ref('processos', pid), { sigilo: true, naoSigilo: false, cliente: '', ativo: '', passivo: '', trib: '', mun: '', vara: '', tipo: '', area: '', obs: '' }],
+    ...S.mov.filter(m => m.p === pid).map(m => [ref('movimentacoes', m.id), { texto: 'Publicação de ' + (m.documento || m.tipo || 'ato') + '. Consulte os autos.', hash: '' }])];
+}
+
+/* ---------- telas ---------- */
+const op = (a, x, t) => (t !== undefined ? `<option value="">${E(t)}</option>` : '') + (x && !a.includes(x) ? [x, ...a] : a).map(o => `<option${o === x ? ' selected' : ''}>${E(o)}</option>`).join('');
+const top = (t, s, b = '') => `<div class="top"><div><h1>${E(t)}</h1><p>${E(s)}</p></div>${b}</div>`;
+const vz = t => `<p class="vz">${t}</p>`, pl = (n, a, b) => n + ' ' + (n === 1 ? a : b);
+const naoLidas = () => S.mov.filter(m => !m.lida).sort((a, b) => b.data.localeCompare(a.data));
+const prazos = () => S.proc.filter(p => p.prazo).sort((a, b) => a.prazo.localeCompare(b.prazo));
+const quando = n => n < 0 ? 'Vencido' : n === 0 ? 'Hoje' : n === 1 ? 'Amanhã' : 'Em ' + n + ' dias';
+const nomeP = p => p.sigilo ? 'Processo sigiloso' : (p.cliente || p.ativo || p.passivo || 'Cliente a preencher');
+const num = pid => (S.proc.find(p => p.id === pid) || {}).numero || pid;
+const tx = m => (m.cancelada ? 'PUBLICAÇÃO CANCELADA. ' : '') + m.texto;
+const corta = (t, n) => t.length > n ? t.slice(0, n).trimEnd() + '...' : t;
+const item = (a, d, t, s, g, w) => `<button class="it" data-a="${E(a)}"><time>${+d.slice(8)}<small>${MES[+d.slice(5, 7) - 1]}</small></time><span><strong>${E(t)}</strong><small>${E(s)}</small></span>${g ? `<span class="tag${w ? ' w' : ''}">${E(g)}</span>` : ''}</button>`;
+const T = {
+  inicio() {
+    const n = naoLidas(), pr = prazos(), lv = S.leads.filter(l => l.etapa === 'Novo').sort((a, b) => b.data.localeCompare(a.data)), u = pr.filter(p => dias(p.prazo) <= 5).length;
+    const ac = S.leads.filter(l => l.prox && !FIM.includes(l.etapa)), nome = (user.displayName || '').split(' ')[0];
+    return top('Bom trabalho' + (nome ? ', ' + nome : ''), `${pl(u, 'prazo', 'prazos')} até ${br(iso(5)).slice(0, 5)}, ${pl(n.length, 'publicação não lida', 'publicações não lidas')} e ${pl(lv.length, 'lead esperando', 'leads esperando')} resposta.`) +
+      `<p id="sy" role="status">${E(U.sync)}</p><div class="dia"><div><section><h2>Próximos prazos</h2>${pr.slice(0, 12).map(p => item('p:' + p.id, p.prazo, nomeP(p), p.numero, quando(dias(p.prazo)), dias(p.prazo) <= 5)).join('') || vz('Nenhum prazo cadastrado. Abra um processo e preencha o próximo prazo.')}</section>
+    <section><h2>Publicações não lidas</h2>${n.slice(0, 8).map(m => item('p:' + m.p, m.data, corta(tx(m), 150), num(m.p), m.tipo)).join('') || vz('Tudo lido.')}${n.length > 8 ? '<p class="acts"><a href="#movimentacoes">Ver todas</a></p>' : ''}</section></div>
+    <div><section><h2>Leads novos</h2>${lv.slice(0, 8).map(l => item('l:' + l.id, l.data, l.nome, l.resumo, l.area)).join('') || vz('Nenhum lead esperando.')}</section>
+    <section><h2>Próximas ações</h2>${ac.slice(0, 10).map(l => item('l:' + l.id, l.data, l.prox, l.nome + ', lead desde ' + br(l.data).slice(0, 5), l.etapa)).join('') || vz('Nada pendente.')}</section></div></div>`;
+  },
+  leads() {
+    const q = U.fl.toLowerCase(), ls = S.leads.filter(l => !q || [l.nome, l.area, l.resumo, l.origem, l.fone].join(' ').toLowerCase().includes(q)).sort((a, b) => b.data.localeCompare(a.data)), fim = ls.filter(l => FIM.includes(l.etapa));
+    return top('Leads', 'Arraste o cartão entre as colunas ou abra para mudar a etapa.', '<button class="b" data-a="novo">Novo lead</button>') +
+      `<div class="fil"><input id="fl" type="search" placeholder="Buscar por nome, área ou origem" aria-label="Buscar leads" value="${E(U.fl)}"></div>
+    <div class="fun">${ETAPAS.map(e => { const c = ls.filter(l => l.etapa === e); return `<div class="col" data-e="${e}"><h3>${e}<span>${c.length}</span></h3>${c.map(l => `<button class="ld" draggable="true" data-l="${E(l.id)}" data-a="l:${E(l.id)}"><strong>${E(l.nome)}</strong><p>${E(l.resumo)}</p><span class="tag">${E(l.area)}</span> <small>${E(l.origem)}</small></button>`).join('')}</div>`; }).join('')}</div>
+    ${fim.length ? `<h2 style="margin:26px 0 8px">Encerrados</h2>${fim.map(l => item('l:' + l.id, l.data, l.nome, l.resumo, l.etapa)).join('')}` : ''}`;
+  },
+  whatsapp() {
+    return top('WhatsApp', 'As conversas do número do escritório vão aparecer aqui, com o robô de triagem e a equipe na mesma tela.') +
+      `<div class="con"><span><b>Número ainda não conectado.</b> Falta comprar o chip.</span></div><section style="max-width:720px"><h2>O que falta para ligar</h2><br>${['Comprar um chip novo, que não esteja em uso em nenhum WhatsApp.', 'Cadastrar o número na API oficial da Meta, no portfólio do escritório.', 'Confirmar o número pelo código que chega no chip.', 'Instalar o robô de triagem e ligar as mensagens a esta tela.', 'A Dra. Kélita aprovar os textos do robô.'].map((t, i) => `<div class="h"><b>${i + 1}.</b> ${t}</div>`).join('')}<p style="margin-top:18px">Enquanto isso, cadastre quem chamar no WhatsApp como lead.</p><div class="acts"><button class="b" data-a="novo">Novo lead</button></div></section>`;
+  },
+  processos() {
+    const f = U.f, u = k => [...new Set(S.proc.map(p => p[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b)), q = (f.q || '').toLowerCase(), qd = dig(q), ult = new Map();
+    S.mov.forEach(m => { const x = ult.get(m.p); if (!x || m.data > x.data) ult.set(m.p, m); });
+    const r = S.proc.filter(p => (!q || [p.numero, p.cliente, p.ativo, p.passivo, p.vara, p.tipo].join(' ').toLowerCase().includes(q) || (qd.length > 4 && p.id.includes(qd))) && ['mun', 'trib', 'area', 'sit'].every(k => !f[k] || p[k] === f[k]))
+      .sort((a, b) => ((ult.get(b.id) || {}).data || '').localeCompare((ult.get(a.id) || {}).data || ''));
+    return top('Processos', `${r.length} de ${pl(S.proc.length, 'processo', 'processos')}. Sigilosos mostram só a movimentação.`, '<button class="b" data-a="novop">Novo processo</button>') +
+      `<div class="fil"><input id="fq" type="search" data-f="q" placeholder="Número, parte, vara ou tipo de ação" aria-label="Buscar processos" value="${E(f.q)}">${[['mun', 'Município'], ['trib', 'Tribunal'], ['area', 'Área'], ['sit', 'Situação']].map(([k, t]) => `<select id="f${k}" data-f="${k}" aria-label="${t}">${op(u(k), f[k], t)}</select>`).join('')}</div>
+    ${r.length ? `<table><thead><tr><th>Processo</th><th>Partes</th><th>Onde corre</th><th>Tipo de ação</th><th>Última movimentação</th></tr></thead><tbody>${r.map(p => { const m = ult.get(p.id);
+        return `<tr><td><button class="n" data-a="p:${E(p.id)}">${E(p.numero)}</button>${p.prazo ? `<br><span class="tag${dias(p.prazo) <= 5 ? ' w' : ''}">Prazo ${br(p.prazo).slice(0, 5)}</span>` : ''}</td><td>${p.sigilo ? 'Sigiloso' : (p.cliente ? `<strong>${E(p.cliente)}</strong><br>` : '') + `<small>${E([p.ativo, p.passivo].filter(Boolean).join(' x '))}</small>`}</td><td>${p.sigilo ? '' : E([p.mun, p.trib].filter(Boolean).join(', ')) + `<br><small>${E(p.vara)}</small>`}</td><td>${p.sigilo ? '' : E(p.tipo) + `<br><small>${E(p.sit)}</small>`}</td><td>${m ? `<small>${br(m.data)}</small><span class="tx">${E(corta(tx(m), 220))}</span>` : ''}</td></tr>`; }).join('')}</tbody></table>`
+      : vz(S.proc.length ? 'Nenhum processo com esses filtros.' : buscando ? 'Trazendo os processos do Comunica PJe...' : 'Nenhum processo ainda. Use Buscar novas em Movimentações.')}`;
+  },
+  movimentacoes() {
+    const r = U.fm === 'todas' ? [...S.mov].sort((a, b) => b.data.localeCompare(a.data)) : naoLidas(), ub = S.cfg.ultimaBusca;
+    return top('Movimentações', ub ? 'Última busca no Comunica PJe: ' + new Date(ub).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) + '.' : 'Publicações do Comunica PJe.', '<button class="b" data-a="buscar">Buscar novas</button>') +
+      `<p id="sy" role="status">${E(U.sync)}</p><div class="fil"><select id="fm" aria-label="Mostrar"><option value="nao"${U.fm === 'nao' ? ' selected' : ''}>Não lidas</option><option value="todas"${U.fm === 'todas' ? ' selected' : ''}>Todas</option></select></div>
+    ${r.slice(0, U.lim).map(m => `<article class="mv${m.lida ? '' : ' nl'}"><time>${br(m.data)}</time><div><button class="n" data-a="p:${E(m.p)}">${E(num(m.p))}</button><p>${E(corta(tx(m), 600))}</p><small>${E([m.tipo, m.tribunal].filter(Boolean).join(', '))}</small></div><button class="b g" data-a="lida:${E(m.id)}">${m.lida ? 'Marcar não lida' : 'Marcar lida'}</button></article>`).join('') || vz('Tudo lido por aqui.')}
+    ${r.length > U.lim ? '<div class="acts"><button class="b g" data-a="mais">Mostrar mais</button></div>' : ''}<p class="vz"><small>Ferramenta de apoio: a contagem de prazo e a consulta oficial no tribunal continuam com a advogada responsável.</small></p>`;
+  },
+  painel() {
+    const n = S.leads.length, pagos = S.leads.filter(l => l.origem === 'Anúncio Meta').length, ct = S.leads.filter(l => l.etapa === 'Contrato fechado').length, vb = +S.cfg.verba || 0;
+    const ba = (ks, k) => { const c = ks.map(x => [x, S.leads.filter(l => l[k] === x).length]).filter(x => x[1]).sort((a, b) => k === 'etapa' ? 0 : b[1] - a[1]), mx = Math.max(1, ...c.map(x => x[1])); return c.map(([x, q]) => `<div class="br"><span>${x}</span><span><i style="width:${q / mx * 100}%"></i></span><b>${q}</b></div>`).join('') || vz('Aparece quando houver leads.'); };
+    return top('Painel', 'Calculado com os leads cadastrados.', `<label>Investido em anúncios (R$)<input id="verba" type="number" min="0" step="10" value="${vb || ''}"></label>`) +
+      `<div class="num"><div><b>${n}</b><span>${n === 1 ? 'lead recebido' : 'leads recebidos'}</span></div><div><b>${pagos && vb ? R(vb / pagos) : 'sem dado'}</b><span>por lead de anúncio</span></div><div><b>${ct}</b><span>${ct === 1 ? 'contrato fechado' : 'contratos fechados'}</span></div><div><b>${n ? Math.round(ct / n * 100) : 0}%</b><span>dos leads viram contrato</span></div></div>
+    <div class="duo"><section><h2>De onde vêm</h2><br>${ba(ORIG, 'origem')}</section><section><h2>Em que etapa estão</h2><br>${ba([...ETAPAS, ...FIM], 'etapa')}</section><section><h2>Áreas procuradas</h2><br>${ba(AREAS, 'area')}</section>
+    <section><h2>Cópia dos dados</h2><br><p>O plano grátis não faz cópia automática. Baixe uma por semana e guarde em lugar seguro: o arquivo tem dados de clientes.</p><div class="acts"><button class="b" data-a="copia">Baixar cópia</button><button class="b g" data-a="sair">Sair do sistema</button></div></section></div>`;
+  },
+};
+function nav() {
+  const b = { leads: S.leads.filter(l => l.etapa === 'Novo').length, movimentacoes: naoLidas().length };
+  $('#nav').innerHTML = `<div class="l">Kélita Cavalcante Advocacia</div>` + Object.entries(VISTAS).map(([k, t]) => `<a href="#${k}"${k === v ? ' aria-current="page"' : ''}>${k === 'movimentacoes' && innerWidth <= 860 ? 'Moviment.' : t}${b[k] ? `<b>${b[k]}</b>` : ''}</a>`).join('') + `<div class="q">${E(user.displayName || user.email)}<br><button data-a="sair">Sair</button></div>`;
+}
+function des() {
+  const on = !!user && S.pronto.size === 4; $('#login').hidden = !!user; $('#app').hidden = !on; if (!on) return;
+  const a = document.activeElement, id = a && a.id, ps = id && a.type === 'search' ? a.selectionStart : null, fx = $('.fun')?.scrollLeft || 0;
+  nav(); $('#v').innerHTML = T[v](); if ($('.fun')) $('.fun').scrollLeft = fx;
+  if (id && $('#' + CSS.escape(id))) { const e = $('#' + CSS.escape(id)); e.focus(); if (ps != null) e.setSelectionRange(ps, ps); }
+}
+function rota() { const h = location.hash.slice(1); v = VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); }
+let tm; function aviso(t) { const a = $('#av'); a.textContent = t; a.hidden = false; clearTimeout(tm); tm = setTimeout(() => a.hidden = true, 3200); }
+
+/* ---------- fichas ---------- */
+const D = $('#d'), abre = h => { D.innerHTML = h; if (!D.open) D.showModal(); D.scrollTop = 0; };
+const cab = (t, s) => `<div class="fh"><div><h2>${E(t)}</h2><small>${E(s)}</small></div><button type="button" class="b g" data-a="fecha">Fechar</button></div>`;
+function fichaL(id) {
+  const n = !id, l = n ? { nome: '', fone: '', cidade: '', area: 'Previdenciário', origem: 'WhatsApp direto', etapa: 'Novo', resumo: '', prox: '', lgpd: 'Pendente', hist: [] } : S.leads.find(x => x.id === id); if (!l) return;
+  abre(cab(n ? 'Novo lead' : l.nome, n ? 'Preencha o que já souber.' : 'Entrou em ' + br(l.data)) + `<form data-s="l:${E(id || '')}"><div class="gr">
+  <label class="f">Nome<input name="nome" required value="${E(l.nome)}"></label><label>WhatsApp<input name="fone" type="tel" value="${E(l.fone)}"></label><label>Cidade<input name="cidade" value="${E(l.cidade)}"></label>
+  <label>Área<select name="area">${op(AREAS, l.area)}</select></label><label>Origem<select name="origem">${op(ORIG, l.origem)}</select></label><label>Etapa<select name="etapa">${op([...ETAPAS, ...FIM], l.etapa)}</select></label><label>Consentimento LGPD<select name="lgpd">${op(['Sim', 'Não', 'Pendente'], l.lgpd)}</select></label>
+  <label class="f">Resumo do caso<textarea name="resumo">${E(l.resumo)}</textarea></label><label class="f">Próxima ação<input name="prox" value="${E(l.prox)}"></label>${n ? '' : '<label class="f">Anotar no histórico<textarea name="nota" placeholder="O que foi conversado"></textarea></label>'}</div><div class="acts"><button class="b">Salvar</button>${n ? '' : `<button type="button" class="b x" data-a="apagal:${E(id)}">Excluir lead</button>`}</div></form>
+  ${(l.hist || []).length ? `<h3>Histórico</h3>${[...l.hist].reverse().map(h => `<div class="h"><small>${br(h.d)}</small><br>${E(h.t)}</div>`).join('')}` : ''}`);
+}
+function fichaP(id) {
+  const n = !id, p = n ? { numero: '', sit: 'Em andamento' } : S.proc.find(x => x.id === id); if (!p) return;
+  const ms = S.mov.filter(m => m.p === id).sort((a, b) => b.data.localeCompare(a.data)), c = (k, t, f) => `<label${f ? ' class="f"' : ''}>${t}<input name="${k}" value="${E(p[k])}"></label>`;
+  abre(cab(n ? 'Novo processo' : nomeP(p), n ? 'Para processos que ainda não apareceram no Comunica PJe.' : p.numero) + `<form data-s="p:${E(id || '')}"><div class="gr">
+  ${n ? '<label class="f">Número do processo<input name="numero" required inputmode="numeric" placeholder="0000000-00.0000.0.00.0000"></label>' : ''}<label>Próximo prazo<input name="prazo" type="date" value="${E(p.prazo)}"></label><label>Sigiloso<select name="sigilo">${op(['Não', 'Sim'], p.sigilo ? 'Sim' : 'Não')}</select></label>
+  ${p.sigilo ? '' : `${c('cliente', 'Cliente', 1)}<label>Situação<select name="sit">${op(SIT, p.sit)}</select></label><label>Área<select name="area">${op(AREAS, p.area, 'Escolha')}</select></label>${c('ativo', 'Polo ativo', 1)}${c('passivo', 'Polo passivo', 1)}${c('mun', 'Município')}${c('trib', 'Tribunal')}${c('vara', 'Vara ou órgão', 1)}${c('tipo', 'Tipo de ação', 1)}<label class="f">Observações<textarea name="obs">${E(p.obs)}</textarea></label>`}</div><div class="acts"><button class="b">Salvar</button></div></form>
+  ${n ? '' : `<h3>Movimentações</h3>${ms.map(m => `<div class="h"><small>${br(m.data)}, ${E(m.tipo)}${m.lida ? '' : ' (não lida)'}</small><br>${E(tx(m))}${m.hash ? `<br><a href="https://comunicaapi.pje.jus.br/api/v1/comunicacao/${encodeURIComponent(m.hash)}/certidao" target="_blank" rel="noopener noreferrer">Abrir certidão</a>` : ''}</div>`).join('') || vz('Nenhuma movimentação ainda.')}`}`);
+}
+function mover(id, e) { const l = S.leads.find(x => x.id === id); if (!l || l.etapa === e) return; grava(updateDoc(ref('leads', id), { etapa: e, hist: [...(l.hist || []), { d: iso(), t: 'Etapa mudou para ' + e + '.' }] }), l.nome + ': ' + e); }
+function copia() {
+  const { leads, proc, mov, cfg } = S, a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify({ geradoEm: new Date().toISOString(), leads, processos: proc, movimentacoes: mov, config: cfg }, null, 1)], { type: 'application/json' }));
+  a.download = 'copia-crm-' + iso() + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+/* ---------- eventos ---------- */
+document.addEventListener('click', ev => {
+  if (ev.target === D) return D.close(); const b = ev.target.closest('[data-a]'); if (!b) return;
+  const a = b.dataset.a, i = a.indexOf(':'), k = i < 0 ? a : a.slice(0, i), x = a.slice(i + 1);
+  if (k === 'l') fichaL(x); if (k === 'p') fichaP(x); if (k === 'novo') fichaL(); if (k === 'novop') fichaP(); if (k === 'fecha') D.close(); if (k === 'sair') signOut(auth); if (k === 'copia') copia();
+  if (k === 'buscar') buscar(true); if (k === 'mais') { U.lim += 60; des(); }
+  if (k === 'lida') { const m = S.mov.find(m => m.id === x); if (m) grava(updateDoc(ref('movimentacoes', x), { lida: !m.lida })); }
+  if (k === 'apagal') { if (b.dataset.ok) { D.close(); grava(deleteDoc(ref('leads', x)), 'Lead excluído'); } else { b.dataset.ok = 1; b.textContent = 'Confirmar: excluir de vez'; } }
+});
+document.addEventListener('submit', async ev => {
+  ev.preventDefault(); const f = ev.target, s = f.dataset.s, i = s.indexOf(':'), k = s.slice(0, i); let id = s.slice(i + 1);
+  const o = Object.fromEntries([...new FormData(f)].map(([a, b]) => [a, String(b).trim()]));
+  if (k === 'l') {
+    const nota = o.nota; delete o.nota; const l = S.leads.find(x => x.id === id), hist = l ? [...(l.hist || [])] : [{ d: iso(), t: 'Cadastrado à mão.' }];
+    if (l && l.etapa !== o.etapa) hist.push({ d: iso(), t: 'Etapa mudou para ' + o.etapa + '.' }); if (nota) hist.push({ d: iso(), t: nota });
+    if (!l) o.data = iso(); D.close(); return grava(setDoc(ref('leads', id || novoId()), { ...o, hist }, { merge: true }), 'Salvo');
+  }
+  if (!id) {
+    id = dig(o.numero); if (id.length !== 20) return aviso('O número precisa ter 20 dígitos.'); if (S.proc.some(p => p.id === id)) { D.close(); fichaP(id); return aviso('Esse processo já está cadastrado.'); }
+    o.numero = id.replace(/^(\d{7})(\d\d)(\d{4})(\d)(\d\d)(\d{4})$/, '$1-$2.$3.$4.$5.$6');
+  }
+  const p = S.proc.find(p => p.id === id), sig = o.sigilo === 'Sim'; delete o.sigilo; D.close();
+  if (sig) { const b = writeBatch(db); if (!p || !p.sigilo) fechar(id).forEach(([r, d]) => b.set(r, d, { merge: true })); b.set(ref('processos', id), { sigilo: true, prazo: o.prazo || '', ...(o.numero ? { numero: o.numero } : {}) }, { merge: true }); return grava(b.commit(), 'Salvo'); }
+  grava(setDoc(ref('processos', id), { ...o, sigilo: false, ...(p && p.sigilo ? { naoSigilo: true, sit: 'Em andamento' } : {}) }, { merge: true }), 'Salvo');
+});
+document.addEventListener('input', ev => { const t = ev.target; if (t.id === 'fl') { U.fl = t.value; des(); } else if (t.dataset.f) { U.f[t.dataset.f] = t.value; des(); } else if (t.id === 'fm') { U.fm = t.value; U.lim = 60; des(); } });
+document.addEventListener('change', ev => { if (ev.target.id === 'verba') grava(setDoc(ref('config', 'geral'), { verba: Math.max(0, +ev.target.value || 0) }, { merge: true }), 'Investimento salvo'); });
+let ar; document.addEventListener('dragstart', e => { const l = e.target.closest?.('[data-l]'); if (l) { ar = l.dataset.l; e.dataTransfer.setData('text/plain', ar); } });
+document.addEventListener('dragover', e => { const c = e.target.closest?.('.col'); document.querySelectorAll('.col.on').forEach(x => x !== c && x.classList.remove('on')); if (c && ar) { e.preventDefault(); c.classList.add('on'); } });
+document.addEventListener('drop', e => { const c = e.target.closest?.('.col'); if (c && ar) { e.preventDefault(); mover(ar, c.dataset.e); } ar = null; });
+document.addEventListener('dragend', () => { ar = null; document.querySelectorAll('.col.on').forEach(x => x.classList.remove('on')); });
+addEventListener('hashchange', rota); addEventListener('resize', () => user && S.pronto.size === 4 && nav());
+v = VISTAS[location.hash.slice(1)] ? location.hash.slice(1) : 'inicio';
