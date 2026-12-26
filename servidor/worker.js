@@ -6,9 +6,11 @@ const TABELAS = [
   'CREATE TABLE IF NOT EXISTS conv (fone TEXT PRIMARY KEY, nome TEXT, texto TEXT, ts INTEGER, entrada INTEGER DEFAULT 0, novas INTEGER DEFAULT 0, anuncio TEXT)',
   'CREATE TABLE IF NOT EXISTS msg (id TEXT PRIMARY KEY, fone TEXT, ts INTEGER, dir TEXT, tipo TEXT, texto TEXT, midia TEXT, nome TEXT, st TEXT, quem TEXT)',
   'CREATE INDEX IF NOT EXISTS msg_fone ON msg (fone, ts)',
+  'CREATE TABLE IF NOT EXISTS push (endpoint TEXT PRIMARY KEY, email TEXT)',
+  'CREATE TABLE IF NOT EXISTS conf (k TEXT PRIMARY KEY, v TEXT)',
 ];
 let pronto = false, chaves = { ate: 0, l: [] };
-const banco = async env => { if (!pronto) { await env.DB.batch(TABELAS.map(t => env.DB.prepare(t))); try { await env.DB.prepare('ALTER TABLE conv ADD COLUMN atende TEXT').run(); } catch { /* coluna já existe */ } pronto = true; } return env.DB; };
+const banco = async env => { if (!pronto) { await env.DB.batch(TABELAS.map(t => env.DB.prepare(t))); for (const c of ['atende', 'tr']) try { await env.DB.prepare(`ALTER TABLE conv ADD COLUMN ${c} TEXT`).run(); } catch { /* coluna já existe */ } pronto = true; } return env.DB; };
 const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 const js = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': ORIGEM, 'access-control-allow-headers': 'authorization,content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS', vary: 'origin' } });
 
@@ -58,10 +60,31 @@ async function recebe(j, env) {
   }
   if (q.length) await db.batch(q);
 }
+const u64 = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''), txt64 = o => u64(new TextEncoder().encode(JSON.stringify(o)));
+/** Par de chaves dos avisos: criado aqui na primeira vez e guardado no banco. A parte privada nunca sai do servidor. */
+async function vapid(db) {
+  let r = await db.prepare("SELECT v FROM conf WHERE k='vapid'").first();
+  if (!r) {
+    const k = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+    await db.prepare("INSERT OR IGNORE INTO conf (k,v) VALUES ('vapid',?)").bind(JSON.stringify({ publica: u64(await crypto.subtle.exportKey('raw', k.publicKey)), privada: await crypto.subtle.exportKey('jwk', k.privateKey) })).run();
+    r = await db.prepare("SELECT v FROM conf WHERE k='vapid'").first();
+  }
+  return JSON.parse(r.v);
+}
+/** Avisa os aparelhos da pessoa. O aviso vai sem conteúdo: nenhum dado do cliente passa pelo Google ou pela Apple. */
+async function notifica(db, email) {
+  try {
+    const l = (await db.prepare('SELECT endpoint FROM push WHERE email=?').bind(email).all()).results; if (!l.length) return; const v = await vapid(db), k = await crypto.subtle.importKey('jwk', v.privada, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+    await Promise.all(l.map(async ({ endpoint }) => {
+      const b = txt64({ typ: 'JWT', alg: 'ES256' }) + '.' + txt64({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 43200, sub: ORIGEM }), a = u64(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, k, new TextEncoder().encode(b)));
+      const r = await fetch(endpoint, { method: 'POST', headers: { authorization: `vapid t=${b}.${a}, k=${v.publica}`, ttl: '86400', urgency: 'high' } }); if (r.status === 404 || r.status === 410) await db.prepare('DELETE FROM push WHERE endpoint=?').bind(endpoint).run(); else if (!r.ok) console.error('aviso', r.status);
+    }));
+  } catch (e) { console.error('aviso', e.message); }
+}
 const lista = l => String(l || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
 function usuarios(env) { const n = Object.fromEntries(String(env.NOMES || '').split(',').map(x => x.split(':').map(y => y.trim())).filter(x => x[1]).map(([e, t]) => [e.toLowerCase(), t])); return [...new Set([...lista(env.EMAILS), ...lista(env.COMUNS)])].map(e => ({ email: e, nome: n[e] || e.split('@')[0] })); }
 async function api(req, env, url, { email, papel }) {
-  if (url.pathname === '/api/eu') return js({ papel, usuarios: usuarios(env) });
+  if (url.pathname === '/api/eu') return js({ papel, usuarios: usuarios(env), chave: (await vapid(await banco(env))).publica });
   const db = await banco(env), rota = url.pathname.slice(5);
   if (req.method === 'GET') {
     if (rota === 'conversas') return js((await db.prepare('SELECT * FROM conv ORDER BY ts DESC LIMIT 300').all()).results);
@@ -73,15 +96,23 @@ async function api(req, env, url, { email, papel }) {
     }
   }
   if (req.method === 'POST') {
+    if (rota === 'push') {
+      const e = String((await req.json().catch(() => ({}))).endpoint || ''); let h = ''; try { const u = new URL(e); h = u.protocol === 'https:' ? u.hostname : ''; } catch { /* endereço inválido */ }
+      if (!/^(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|[\w.-]+\.push\.apple\.com|[\w.-]+\.notify\.windows\.com)$/.test(h)) return js({ erro: 'Este navegador não aceita avisos.' }, 400);
+      await db.prepare('INSERT INTO push (endpoint,email) VALUES (?1,?2) ON CONFLICT(endpoint) DO UPDATE SET email=?2').bind(e, email.toLowerCase()).run(); return js({ ok: 1 });
+    }
     const o = /^multipart\//.test(req.headers.get('content-type') || '') ? Object.fromEntries(await req.formData()) : await req.json().catch(() => ({})), fone = String(o.fone || ''), c = await db.prepare('SELECT * FROM conv WHERE fone=?').bind(fone).first();
     if (!c) return js({ erro: 'Conversa não encontrada.' }, 404);
     if (rota === 'lida') { await db.prepare('UPDATE conv SET novas=0 WHERE fone=?').bind(fone).run(); return js({ ok: 1 }); }
     if (rota === 'apagar' && papel !== 'geral') return js({ erro: 'Só o acesso geral pode apagar conversas.' }, 403);
-    if (rota === 'atende') {
-      if (papel !== 'geral') return js({ erro: 'Só o acesso geral pode escolher o atendente.' }, 403);
-      const a = String(o.atende || '').toLowerCase(); if (a && !usuarios(env).some(x => x.email === a)) return js({ erro: 'Usuário não encontrado.' }, 400);
-      await db.prepare('UPDATE conv SET atende=? WHERE fone=?').bind(a || null, fone).run(); return js({ ok: 1 });
+    if (rota === 'transferir') {
+      const para = String(o.para || '').toLowerCase(), obs = String(o.obs || '').trim().slice(0, 1000), de = email.toLowerCase(), ts = Date.now();
+      if (!usuarios(env).some(x => x.email === para)) return js({ erro: 'Escolha para quem transferir.' }, 400);
+      await db.batch([db.prepare('UPDATE conv SET atende=?, tr=? WHERE fone=?').bind(para, JSON.stringify({ de, para, obs, ts, vista: para === de }), fone),
+        db.prepare('INSERT INTO msg (id,fone,ts,dir,tipo,texto,nome,quem) VALUES (?,?,?,?,?,?,?,?)').bind('i-' + crypto.randomUUID(), fone, ts, 'i', 'transferencia', obs, para, de)]);
+      if (para !== de) await notifica(db, para); return js({ ok: 1 });
     }
+    if (rota === 'vista') { const t = JSON.parse(c.tr || 'null'); if (t && t.para === email.toLowerCase()) await db.prepare('UPDATE conv SET tr=? WHERE fone=?').bind(JSON.stringify({ ...t, vista: true }), fone).run(); return js({ ok: 1 }); }
     if (rota === 'apagar') { await db.batch([db.prepare('DELETE FROM msg WHERE fone=?').bind(fone), db.prepare('DELETE FROM conv WHERE fone=?').bind(fone)]); return js({ ok: 1 }); }
     if (rota === 'enviar') {
       const texto = String(o.texto || '').trim(), arq = o.arquivo && typeof o.arquivo === 'object' ? o.arquivo : null; if ((!texto && !arq) || texto.length > (arq ? 1024 : 4096)) return js({ erro: arq ? 'A legenda do anexo pode ter até 1.024 caracteres.' : 'Escreva uma mensagem de até 4.096 caracteres.' }, 400);
