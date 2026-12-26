@@ -1,8 +1,9 @@
 // CRM do escritório. Só código aqui: os dados ficam no Firestore, protegidos por login e por regra de acesso.
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
-import { getFirestore, collection, doc, onSnapshot, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes } from './djen.js';
+import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
+import { lerPublicacoes, lerProcesso } from './djen.js';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, FASES } from './radar.js';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -30,7 +31,7 @@ const ETAPAS = ['Novo', 'Em triagem', 'Aguardando advogada', 'Consulta agendada'
 const AREAS = ['Previdenciário', 'Trabalhista', 'Família', 'Consumidor', 'Cível', 'Criminal', 'Outra'];
 const ORIG = ['Anúncio Meta', 'Direct Instagram', 'WhatsApp direto', 'Indicação', 'Google Ads', 'Site', 'Outro'];
 const SIT = ['Em andamento', 'Suspenso', 'Sentenciado', 'Em recurso', 'Arquivado'];
-const VISTAS = { inicio: 'Início', leads: 'Leads', whatsapp: 'WhatsApp', processos: 'Processos', movimentacoes: 'Movimentações', painel: 'Painel' };
+const VISTAS = { inicio: 'Início', leads: 'Leads', whatsapp: 'WhatsApp', processos: 'Processos', movimentacoes: 'Movimentações', radar: 'Radar', painel: 'Painel' };
 
 /* ---------- estado ---------- */
 const vazio = () => ({ leads: [], proc: [], mov: [], cfg: {}, pronto: new Set() });
@@ -50,13 +51,14 @@ $('#entrar').onclick = async () => {
   }
 };
 onAuthStateChanged(auth, u => {
-  soltar.forEach(f => f()); soltar = []; S = vazio(); user = u; $('#car').hidden = true;
+  soltar.forEach(f => f()); soltar = []; S = vazio(); RD.salvas = []; RD.linhas = null; RD.id = ''; RD.parar = true; user = u; $('#car').hidden = true;
   if (!u) { $('#d').close(); return des(); }
   $('#car').hidden = false;
   const ouve = (col, campo) => onSnapshot(collection(db, col), q => {
     S[campo] = q.docs.map(d => ({ ...d.data(), id: d.id })); chegou(campo);
   }, negado);
   soltar = [ouve('leads', 'leads'), ouve('processos', 'proc'), ouve('movimentacoes', 'mov'),
+    onSnapshot(collection(db, 'radar'), q => { RD.salvas = q.docs.map(d => ({ ...d.data(), id: d.id })); if (v === 'radar' && !RD.lendo) des(); }, negado),
     onSnapshot(ref('config', 'geral'), d => { S.cfg = d.data() || {}; chegou('cfg'); }, negado)];
 });
 function negado(e) {
@@ -81,27 +83,102 @@ async function buscar(manual) {
     const conhecidos = new Map(S.proc.map(p => [p.id, p]));
     const { itens, faltou } = await lerPublicacoes(OABS, desde, {
       sigilosos: S.proc.filter(p => p.sigilo).map(p => p.id), liberados: S.proc.filter(p => p.naoSigilo).map(p => p.id) });
-    const ja = new Map(S.mov.map(m => [m.id, m])), ops = [], novosP = new Map(); let novas = 0;
-    for (const i of itens) {
-      const id = String(i.id), pid = dig(i.processo), m = ja.get(id), p = conhecidos.get(pid);
-      if (!m) { novas++; ops.push([ref('movimentacoes', id), { p: pid, data: i.data, tribunal: i.tribunal, tipo: i.tipo, documento: i.documento, texto: i.texto, hash: i.hash, cancelada: i.cancelada, lida: dias(i.data) < -15 }]); }
-      else if (i.cancelada && !m.cancelada) ops.push([ref('movimentacoes', id), { cancelada: true, lida: false }]);
-      if (p && i.sigilo && !p.sigilo) { fechar(p.id).forEach(o => ops.push(o)); p.sigilo = true; }
-      if (!p) {
-        const n = novosP.get(pid) || { i, A: new Set(), P: new Set() }; if (i.data > n.i.data) n.i = i;
-        i.partes.forEach(x => n[x.polo] && n[x.polo].add(x.nome)); novosP.set(pid, n);
-      }
-    }
-    for (const [pid, n] of novosP) {
-      const base = { numero: n.i.processo, cliente: '', ativo: '', passivo: '', trib: '', mun: '', vara: '', tipo: '', area: '', sit: 'Em andamento', prazo: '', obs: '', sigilo: !!n.i.sigilo };
-      ops.push([ref('processos', pid), n.i.sigilo ? base : { ...base, ativo: [...n.A].join('; '), passivo: [...n.P].join('; '), trib: n.i.tribunal, mun: n.i.municipio, vara: n.i.orgao, tipo: n.i.classe, area: n.i.area }]);
-    }
-    for (let k = 0; k < ops.length; k += 400) { diz('Gravando ' + Math.min(k + 400, ops.length) + ' de ' + ops.length + '...'); const b = writeBatch(db); ops.slice(k, k + 400).forEach(([r, d]) => b.set(r, d, { merge: true })); await b.commit(); }
+    for (const p of S.proc.filter(p => p.acompanhar)) itens.push(...await lerProcesso(p.id, p.sigilo ? [p.id] : [], p.naoSigilo ? [p.id] : []));
+    const novas = await gravaItens(itens, conhecidos, diz);
     if (!faltou) await setDoc(ref('config', 'geral'), { ultimaBusca: new Date().toISOString() }, { merge: true });
     diz(faltou ? faltou + ' publicações não vieram. Busque de novo.' : novas ? novas + (novas === 1 ? ' publicação nova.' : ' publicações novas.') : 'Nenhuma publicação nova.');
     if (manual || novas) aviso(U.sync);
   } catch (e) { console.error(e); diz('Não consegui buscar: ' + (e.message || 'tente de novo em alguns minutos') + '.'); if (manual) aviso(U.sync); }
   finally { buscando = false; }
+}
+/** Grava publicações novas e cria os processos que faltam. Devolve quantas são novas. */
+async function gravaItens(itens, conhecidos, diz = () => {}) {
+  const ja = new Map(S.mov.map(m => [m.id, m])), ops = [], novosP = new Map(), vistos = new Set(); let novas = 0;
+  for (const i of itens) {
+    const id = String(i.id), pid = dig(i.processo), m = ja.get(id), p = conhecidos.get(pid); if (vistos.has(id)) continue; vistos.add(id);
+    if (!m) { novas++; ops.push([ref('movimentacoes', id), { p: pid, data: i.data, tribunal: i.tribunal, tipo: i.tipo, documento: i.documento, texto: i.texto, hash: i.hash, cancelada: i.cancelada, lida: dias(i.data) < -15 }]); }
+    else if (i.cancelada && !m.cancelada) ops.push([ref('movimentacoes', id), { cancelada: true, lida: false }]);
+    if (p && i.sigilo && !p.sigilo) { fechar(p.id).forEach(o => ops.push(o)); p.sigilo = true; }
+    if (!p || p.vazio) {
+      const n = novosP.get(pid) || { i, A: new Set(), P: new Set() }; if (i.data > n.i.data) n.i = i;
+      i.partes.forEach(x => n[x.polo] && n[x.polo].add(x.nome)); novosP.set(pid, n);
+    }
+  }
+  for (const [pid, n] of novosP) {
+    const i = n.i, dados = i.sigilo ? { sigilo: true } : { ativo: [...n.A].join('; '), passivo: [...n.P].join('; '), trib: i.tribunal, mun: i.municipio, vara: i.orgao, tipo: i.classe, area: i.area };
+    const base = { numero: i.processo, cliente: '', ativo: '', passivo: '', trib: '', mun: '', vara: '', tipo: '', area: '', sit: 'Em andamento', prazo: '', obs: '', sigilo: false };
+    if (conhecidos.has(pid)) { ops.push([ref('processos', pid), i.sigilo ? { ...dados, cliente: '', obs: '' } : Object.fromEntries(Object.entries(dados).filter(([, x]) => x))]); } else ops.push([ref('processos', pid), { ...base, ...dados }]);
+  }
+  for (let k = 0; k < ops.length; k += 400) { diz('Gravando ' + Math.min(k + 400, ops.length) + ' de ' + ops.length + '...'); const b = writeBatch(db); ops.slice(k, k + 400).forEach(([r, d]) => b.set(r, d, { merge: true })); await b.commit(); }
+  return novas;
+}
+/** Cadastra um processo pelo número e traz tudo o que o DJEN tem dele. */
+async function puxar(pid) {
+  try { aviso('Buscando as publicações do processo...'); const it = await lerProcesso(pid); const n = await gravaItens(it, new Map([[pid, { id: pid, vazio: true }]])); aviso(n ? 'Processo cadastrado com ' + pl(n, 'publicação', 'publicações') + '.' : 'Processo cadastrado. O DJEN não tem publicações dele.'); }
+  catch (e) { console.error(e); aviso('Cadastrei, mas não consegui buscar: ' + e.message + '.'); }
+}
+
+/* ---------- radar da comarca ---------- */
+const RD = { salvas: [], id: '', linhas: null, est: [], f: { ord: 'u' }, lim: 60, trib: 'TJAM', com: 'Humaitá', tribs: ['TJAM', 'TJSP'], varas: null, sel: new Set(), per: 90, lendo: false, parar: false, msg: '' };
+const mask = n => n.replace(/^(\d{7})(\d\d)(\d{4})(\d)(\d\d)(\d{4})$/, '$1-$2.$3.$4.$5.$6');
+const rdiz = t => { RD.msg = t; const e = $('#rs'); if (e) e.textContent = t; };
+async function abrirRadar(id) {
+  const m = RD.salvas.find(x => x.id === id); if (!m) return; RD.id = id; RD.linhas = null; RD.f = { ord: 'u' }; RD.lim = 60; des();
+  try { const ps = await Promise.all(Array.from({ length: m.partes }, (_, k) => getDoc(ref('radardados', id + '_' + k)))); if (RD.id !== id) return; RD.linhas = ps.flatMap(p => JSON.parse((p.data() || { j: '[]' }).j)); }
+  catch (e) { console.error(e); RD.linhas = []; rdiz('Não consegui abrir a comarca salva.'); }
+  des();
+}
+async function salvarRadar(id, meta, mapa) {
+  const l = [...mapa.values()], T = 2500, partes = Math.max(1, Math.ceil(l.length / T));
+  for (let k = 0; k < partes; k++) await setDoc(ref('radardados', id + '_' + k), { j: JSON.stringify(l.slice(k * T, k * T + T)) });
+  await setDoc(ref('radar', id), { ...meta, partes, total: l.length, atualizado: new Date().toISOString() });
+}
+async function lerRadar(atualizar) {
+  if (RD.lendo) return; const hoje = iso(); let id, meta, mapa = new Map(), alvo;
+  if (atualizar) {
+    const m = RD.salvas.find(x => x.id === RD.id); if (!m || !RD.linhas) return; id = m.id; meta = { trib: m.trib, comarca: m.comarca, varas: m.varas.map(x => ({ ...x })), est: m.est || {} };
+    RD.linhas.forEach(x => mapa.set(x.n, x)); alvo = meta.varas.map(x => [x, x.ate ? new Date(new Date(x.ate + 'T12:00') - 2 * 864e5).toLocaleDateString('en-CA') : x.desde]);
+  } else {
+    const vs = (RD.varas || []).filter(x => RD.sel.has(x.id)); if (!vs.length) return aviso('Escolha pelo menos uma vara.');
+    id = chaveRadar(RD.trib, RD.com); const desde = iso(-RD.per); meta = { trib: RD.trib, comarca: RD.com.trim(), varas: vs.map(x => ({ ...x, desde, ate: '' })), est: {} }; alvo = meta.varas.map(x => [x, desde]);
+  }
+  RD.lendo = true; RD.parar = false; des(); let falta = 0, k = 0; const cont = {}, resto = {};
+  try {
+    for (const [vara, desde] of alvo) {
+      k++; const r = await lerVara(meta.trib, vara.id, desde, hoje, mapa, vara.ate ? resto : cont, { parar: () => RD.parar || !user, passo: n => rdiz(`Vara ${k} de ${alvo.length}: ${n} publicações lidas, ${mapa.size} processos até agora. Deixe esta página aberta.`) });
+      if (r.parou) break; falta += r.faltou; vara.ate = hoje;
+    }
+    if (!user) return;
+    for (const [c, x] of Object.entries(cont)) { const e = meta.est[c] || { t: 0, a: 0 }; meta.est[c] = { t: e.t + x.t.size, a: e.a + x.a.size }; }
+    await salvarRadar(id, meta, mapa); RD.id = id; RD.linhas = [...mapa.values()]; RD.varas = null; RD.f = { ord: 'u' };
+    rdiz(RD.parar ? 'Leitura interrompida. O que já foi lido está salvo; use Atualizar para completar.' : falta ? falta + ' publicações não vieram. Use Atualizar mais tarde.' : 'Leitura concluída.');
+  } catch (e) {
+    console.error(e); if (mapa.size && user) { try { await salvarRadar(id, meta, mapa); RD.id = id; RD.linhas = [...mapa.values()]; } catch (x) { console.error(x); } } rdiz('A leitura parou: ' + (e.message || 'erro') + '. O que já foi lido está salvo; use Atualizar para completar.');
+  } finally { RD.lendo = false; des(); }
+}
+function telaRadar() {
+  const m = RD.salvas.find(x => x.id === RD.id), f = RD.f, pers = [[90, 'Últimos 3 meses'], [30, 'Últimos 30 dias'], [7, 'Últimos 7 dias'], [1, 'Ontem e hoje']];
+  let h = top('Radar da Comarca', 'Uma linha por processo, sempre com o último andamento publicado no DJEN.', m && !RD.lendo ? '<button class="b" data-a="ratual">Atualizar</button>' : '') + `<p id="rs" role="status">${E(RD.msg)}</p>`;
+  if (RD.lendo) return h + '<div class="acts"><button class="b g" data-a="rparar">Parar e salvar o que já leu</button></div>';
+  if (RD.salvas.length) h += `<div class="acts" style="margin:0 0 18px">${RD.salvas.map(x => `<button class="b${x.id === RD.id ? '' : ' g'}" data-a="rabre:${E(x.id)}">${E(x.comarca)} (${E(x.trib)})</button>`).join('')}</div>`;
+  h += `<details class="rb"${RD.varas || !RD.salvas.length ? ' open' : ''}><summary>Ler outra comarca</summary><div class="fil"><label>Comarca<input id="rcom" value="${E(RD.com)}"></label><label>Tribunal<select id="rtrib">${op(RD.tribs, RD.trib)}</select></label><label>Período<select id="rper">${pers.map(([n, t]) => `<option value="${n}"${n === RD.per ? ' selected' : ''}>${t}</option>`).join('')}</select></label></div><button class="b g" data-a="rvaras">Listar varas</button>
+  ${RD.varas ? RD.varas.length ? `<fieldset class="vs"><legend>${pl(RD.varas.length, 'vara encontrada', 'varas encontradas')}</legend>${RD.varas.map(x => `<label><input type="checkbox" data-v="${E(x.id)}"${RD.sel.has(x.id) ? ' checked' : ''}><span>${E(x.nome)}</span></label>`).join('')}</fieldset><div class="acts"><button class="b" data-a="rler">Ler processos</button><button class="b g" data-a="rtodas">${RD.sel.size === RD.varas.length ? 'Desmarcar todas' : 'Marcar todas'}</button></div><p><small>Três meses de uma comarca pequena levam cerca de 10 minutos. Em capital, escolha poucas varas.</small></p>` : vz('Nenhuma vara com esse nome neste tribunal.') : ''}</details>`;
+  if (!m) return h; if (!RD.linhas) return h + vz('Abrindo a comarca...');
+  const nv = new Map(m.varas.map(x => [String(x.id), x.nome])), curto = s => String(s || '').replace(new RegExp('\\s*da comarca de ' + m.comarca.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'), '');
+  const un = k => [...new Set(RD.linhas.map(x => x[k]).filter(Boolean))].sort((a, b) => a.localeCompare(b)), qd = dig(f.q);
+  const r = RD.linhas.filter(x => (!qd || x.n.includes(qd)) && (!f.v || String(x.v) === f.v) && (!f.c || x.c === f.c) && (!f.f || (x.f || 'Em andamento') === f.f && !x.s) && (!f.a || x.a.startsWith(f.a)) && (!f.de || (f.ord === 'd' ? x.d : x.u) >= f.de) && (!f.at || ((f.ord === 'd' ? x.d : x.u) || '9') <= f.at) && (f.ord !== 'd' || x.d)).sort((a, b) => (b[f.ord] || '').localeCompare(a[f.ord] || '') || a.n.localeCompare(b.n));
+  const at = [...new Set(RD.linhas.map(x => x.a.split(/[:.]/)[0]))].filter(Boolean).sort(), sel = (k, t, o) => `<label>${t}<select id="rf${k}" data-r="${k}">${o}</select></label>`, tem = new Set(S.proc.map(p => p.id));
+  h += `<div class="fil rf"><label>Número<input id="rfq" type="search" data-r="q" value="${E(f.q)}" inputmode="numeric"></label>${sel('v', 'Vara', '<option value="">Todas</option>' + m.varas.map(x => `<option value="${E(x.id)}"${f.v === String(x.id) ? ' selected' : ''}>${E(curto(x.nome))}</option>`).join(''))}${sel('c', 'Tipo de ação', op(un('c'), f.c, 'Todos'))}${sel('f', 'Fase (estimada)', op(FASES, f.f, 'Todas'))}${sel('a', 'Último ato', op(at, f.a, 'Todos'))}
+  ${sel('ord', 'Considerar a data de', `<option value="u"${f.ord === 'u' ? ' selected' : ''}>Último andamento</option><option value="d"${f.ord === 'd' ? ' selected' : ''}>Distribuição</option>`)}<label>De<input id="rfde" type="date" data-r="de" value="${E(f.de)}"></label><label>Até<input id="rfat" type="date" data-r="at" value="${E(f.at)}"></label></div>
+  <p class="acts" style="margin:0 0 12px"><b>${pl(r.length, 'processo', 'processos')}</b> de ${RD.linhas.length}. Atualizado em ${E(new Date(m.atualizado).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }))}.</p>
+  ${r.length ? `<table><thead><tr><th>Processo</th><th>Vara</th><th>Tipo de ação</th><th>Fase</th><th>Último andamento</th><th></th></tr></thead><tbody>${r.slice(0, RD.lim).map(x => `<tr><td><strong class="nn">${mask(x.n)}</strong>${x.d ? `<br><small>Distribuído em ${br(x.d)}</small>` : ''}</td><td>${x.s ? '' : `<small>${E(curto(nv.get(String(x.v)) || ''))}</small>`}</td><td>${x.s ? 'Sigiloso' : E(x.c)}</td><td>${x.s ? '' : E(x.f || 'Em andamento')}</td><td><small>${br(x.u)}</small><br>${E(x.s ? x.a.split(':')[0] : x.a)}</td><td><button class="b g" data-a="${tem.has(x.n) ? 'p' : 'rcad'}:${x.n}">${tem.has(x.n) ? 'Ver processo' : 'Cadastrar processo'}</button></td></tr>`).join('')}</tbody></table>${r.length > RD.lim ? '<div class="acts"><button class="b g" data-a="rmais">Mostrar mais</button></div>' : ''}` : vz('Nenhum processo com esses filtros.')}`;
+  const es = Object.entries(m.est || {}).filter(([, e]) => e.t >= 5).map(([c, e]) => [c, e.t, Math.round((e.t - e.a) / e.t * 100)]).sort((a, b) => b[1] - a[1]).slice(0, 12), mx = Math.max(1, ...es.map(e => e[1]));
+  if (es.length) h += `<section style="margin-top:38px"><h2>O que mais corre em ${E(m.comarca)}</h2><p style="margin:8px 0 14px"><small>Total de processos por tipo de ação e, ao lado, em quantos por cento nenhuma publicação lida trazia advogado. É uma estimativa para orientar conteúdo e anúncios.</small></p>${es.map(([c, t, s]) => `<div class="br r3"><span>${E(c)}</span><span><i style="width:${t / mx * 100}%"></i></span><b>${t}</b><small>${s}% sem advogado</small></div>`).join('')}</section>`;
+  return h;
+}
+function fichaCad(n) {
+  const x = (RD.linhas || []).find(x => x.n === n); if (!x) return;
+  abre(cab('Cadastrar processo', mask(n)) + `<p style="margin-bottom:16px">Ao cadastrar, o sistema traz as partes, o teor e todas as publicações, e passa a acompanhar o processo.</p><form data-s="c:${n}"><div class="gr"><label class="f">Cliente do escritório neste processo<input name="cliente" required></label><label class="f">Como o cliente chegou<select name="vinculo" required><option value="">Escolha</option><option>Já é cliente do escritório</option><option>Procurou o escritório</option><option>Indicação de cliente ou colega</option></select></label></div><div class="acts"><button class="b">Cadastrar e trazer tudo</button></div></form>`);
 }
 /** Gravações que deixam um processo só com a movimentação. */
 function fechar(pid) {
@@ -153,6 +230,7 @@ const T = {
         return `<tr><td><button class="n" data-a="p:${E(p.id)}">${E(p.numero)}</button>${p.prazo ? `<br><span class="tag${dias(p.prazo) <= 5 ? ' w' : ''}">Prazo ${br(p.prazo).slice(0, 5)}</span>` : ''}</td><td>${p.sigilo ? 'Sigiloso' : (p.cliente ? `<strong>${E(p.cliente)}</strong><br>` : '') + `<small>${E([p.ativo, p.passivo].filter(Boolean).join(' x '))}</small>`}</td><td>${p.sigilo ? '' : E([p.mun, p.trib].filter(Boolean).join(', ')) + `<br><small>${E(p.vara)}</small>`}</td><td>${p.sigilo ? '' : E(p.tipo) + `<br><small>${E(p.sit)}</small>`}</td><td>${m ? `<small>${br(m.data)}</small><span class="tx">${E(corta(tx(m), 220))}</span>` : ''}</td></tr>`; }).join('')}</tbody></table>`
       : vz(S.proc.length ? 'Nenhum processo com esses filtros.' : buscando ? 'Trazendo os processos do Comunica PJe...' : 'Nenhum processo ainda. Use Buscar novas em Movimentações.')}`;
   },
+  radar: () => telaRadar(),
   movimentacoes() {
     const r = U.fm === 'todas' ? [...S.mov].sort((a, b) => b.data.localeCompare(a.data)) : naoLidas(), ub = S.cfg.ultimaBusca;
     return top('Movimentações', ub ? 'Última busca no Comunica PJe: ' + new Date(ub).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }) + '.' : 'Publicações do Comunica PJe.', '<button class="b" data-a="buscar">Buscar novas</button>') +
@@ -172,6 +250,7 @@ const T = {
 function nav() {
   const b = { leads: S.leads.filter(l => l.etapa === 'Novo').length, movimentacoes: naoLidas().length };
   $('#nav').innerHTML = `<div class="l">Kélita Cavalcante Advocacia</div>` + Object.entries(VISTAS).map(([k, t]) => `<a href="#${k}"${k === v ? ' aria-current="page"' : ''}>${k === 'movimentacoes' && innerWidth <= 860 ? 'Moviment.' : t}${b[k] ? `<b>${b[k]}</b>` : ''}</a>`).join('') + `<div class="q">${E(user.displayName || user.email)}<br><button data-a="sair">Sair</button></div>`;
+  const nv = $('#nav'), at = nv.querySelector('[aria-current]'); if (at) nv.scrollLeft = at.offsetLeft - 120;
 }
 function des() {
   const on = !!user && S.pronto.size === 4; $('#login').hidden = !!user; $('#app').hidden = !on; if (!on) return;
@@ -179,7 +258,7 @@ function des() {
   nav(); $('#v').innerHTML = T[v](); if ($('.fun')) $('.fun').scrollLeft = fx;
   if (id && $('#' + CSS.escape(id))) { const e = $('#' + CSS.escape(id)); e.focus(); if (ps != null) e.setSelectionRange(ps, ps); }
 }
-function rota() { const h = location.hash.slice(1); v = VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); }
+function rota() { const h = location.hash.slice(1); v = VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); if (v === 'radar' && user) { if (RD.tribs.length < 3) listaTribunais().then(l => { if (l.length) { RD.tribs = l; const e = $('#rtrib'); if (e) e.innerHTML = op(l, RD.trib); } }).catch(() => {}); if (!RD.id && RD.salvas.length) abrirRadar(RD.salvas[0].id); } }
 let tm; function aviso(t) { const a = $('#av'); a.textContent = t; a.hidden = false; clearTimeout(tm); tm = setTimeout(() => a.hidden = true, 3200); }
 
 /* ---------- fichas ---------- */
@@ -214,6 +293,10 @@ document.addEventListener('click', ev => {
   const a = b.dataset.a, i = a.indexOf(':'), k = i < 0 ? a : a.slice(0, i), x = a.slice(i + 1);
   if (k === 'l') fichaL(x); if (k === 'p') fichaP(x); if (k === 'novo') fichaL(); if (k === 'novop') fichaP(); if (k === 'fecha') D.close(); if (k === 'sair') signOut(auth); if (k === 'copia') copia();
   if (k === 'buscar') buscar(true); if (k === 'mais') { U.lim += 60; des(); }
+  if (k === 'rabre') abrirRadar(x); if (k === 'ratual') lerRadar(true); if (k === 'rler') lerRadar(false); if (k === 'rmais') { RD.lim += 60; des(); } if (k === 'rcad') fichaCad(x);
+  if (k === 'rparar') { RD.parar = true; rdiz('Parando e salvando...'); }
+  if (k === 'rtodas') { RD.sel = new Set(RD.sel.size === RD.varas.length ? [] : RD.varas.map(v => v.id)); des(); }
+  if (k === 'rvaras') { b.disabled = true; rdiz('Buscando as varas...'); listaVaras(RD.trib, RD.com).then(l => { RD.varas = l; RD.sel = new Set(l.map(v => v.id)); rdiz(''); des(); }).catch(e => { rdiz('Não consegui listar: ' + e.message + '.'); des(); }); }
   if (k === 'lida') { const m = S.mov.find(m => m.id === x); if (m) grava(updateDoc(ref('movimentacoes', x), { lida: !m.lida })); }
   if (k === 'apagal') { if (b.dataset.ok) { D.close(); grava(deleteDoc(ref('leads', x)), 'Lead excluído'); } else { b.dataset.ok = 1; b.textContent = 'Confirmar: excluir de vez'; } }
 });
@@ -225,15 +308,19 @@ document.addEventListener('submit', async ev => {
     if (l && l.etapa !== o.etapa) hist.push({ d: iso(), t: 'Etapa mudou para ' + o.etapa + '.' }); if (nota) hist.push({ d: iso(), t: nota });
     if (!l) o.data = iso(); D.close(); return grava(setDoc(ref('leads', id || novoId()), { ...o, hist }, { merge: true }), 'Salvo');
   }
+  if (k === 'c') { D.close(); return setDoc(ref('processos', id), { numero: mask(id), cliente: o.cliente, obs: 'Origem: ' + o.vinculo + '.', ativo: '', passivo: '', trib: '', mun: '', vara: '', tipo: '', area: '', sit: 'Em andamento', prazo: '', sigilo: false, acompanhar: true }).then(() => puxar(id)).catch(falha); }
+  const novo = !id;
   if (!id) {
     id = dig(o.numero); if (id.length !== 20) return aviso('O número precisa ter 20 dígitos.'); if (S.proc.some(p => p.id === id)) { D.close(); fichaP(id); return aviso('Esse processo já está cadastrado.'); }
-    o.numero = id.replace(/^(\d{7})(\d\d)(\d{4})(\d)(\d\d)(\d{4})$/, '$1-$2.$3.$4.$5.$6');
+    o.numero = mask(id); o.acompanhar = true;
   }
   const p = S.proc.find(p => p.id === id), sig = o.sigilo === 'Sim'; delete o.sigilo; D.close();
   if (sig) { const b = writeBatch(db); if (!p || !p.sigilo) fechar(id).forEach(([r, d]) => b.set(r, d, { merge: true })); b.set(ref('processos', id), { sigilo: true, prazo: o.prazo || '', ...(o.numero ? { numero: o.numero } : {}) }, { merge: true }); return grava(b.commit(), 'Salvo'); }
+  if (novo) return setDoc(ref('processos', id), { ...o, sigilo: false }, { merge: true }).then(() => puxar(id)).catch(falha);
   grava(setDoc(ref('processos', id), { ...o, sigilo: false, ...(p && p.sigilo ? { naoSigilo: true, sit: 'Em andamento' } : {}) }, { merge: true }), 'Salvo');
 });
-document.addEventListener('input', ev => { const t = ev.target; if (t.id === 'fl') { U.fl = t.value; des(); } else if (t.dataset.f) { U.f[t.dataset.f] = t.value; des(); } else if (t.id === 'fm') { U.fm = t.value; U.lim = 60; des(); } });
+document.addEventListener('change', ev => { const t = ev.target; if (t.dataset.v) { const id = +t.dataset.v; t.checked ? RD.sel.add(id) : RD.sel.delete(id); } else if (t.id === 'rtrib') { RD.trib = t.value; RD.varas = null; } else if (t.id === 'rper') RD.per = +t.value; else if (t.dataset.r && t.type !== 'search') { RD.f[t.dataset.r] = t.value; RD.lim = 60; des(); } });
+document.addEventListener('input', ev => { const t = ev.target; if (t.id === 'rcom') { RD.com = t.value; return; } if (t.id === 'rfq') { RD.f.q = t.value; RD.lim = 60; return des(); } if (t.id === 'fl') { U.fl = t.value; des(); } else if (t.dataset.f) { U.f[t.dataset.f] = t.value; des(); } else if (t.id === 'fm') { U.fm = t.value; U.lim = 60; des(); } });
 document.addEventListener('change', ev => { if (ev.target.id === 'verba') grava(setDoc(ref('config', 'geral'), { verba: Math.max(0, +ev.target.value || 0) }, { merge: true }), 'Investimento salvo'); });
 let ar; document.addEventListener('dragstart', e => { const l = e.target.closest?.('[data-l]'); if (l) { ar = l.dataset.l; e.dataTransfer.setData('text/plain', ar); } });
 document.addEventListener('dragover', e => { const c = e.target.closest?.('.col'); document.querySelectorAll('.col.on').forEach(x => x !== c && x.classList.remove('on')); if (c && ar) { e.preventDefault(); c.classList.add('on'); } });

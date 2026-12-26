@@ -1,7 +1,8 @@
 // Leitura do Comunica PJe (DJEN/CNJ). API pública, sem chave; só responde a acessos do Brasil.
 // Referência: https://github.com/rvsanches/skills-datajud-djen
 const SUFIXOS = ['', '-O', '-A', '-N', '-B', '-S', '-E'];
-const dorme = ms => new Promise(r => setTimeout(r, ms)), dig = s => String(s || '').replace(/\D/g, '');
+export const dorme = ms => new Promise(r => setTimeout(r, ms));
+export const dig = s => String(s || '').replace(/\D/g, '');
 
 export function limpa(h) {
   const d = new DOMParser().parseFromString(String(h || '').replace(/<br\s*\/?>|<\/(p|div|td|li|tr|h\d)>/gi, ' '), 'text/html');
@@ -17,7 +18,7 @@ const soMovimento = (i, t) => {
   const m = t.match(/movimento \(seq\. \d+\)[^()]{3,150}\(\d\d\/\d\d\/\d{4}\)/i);
   return m ? m[0][0].toUpperCase() + m[0].slice(1) + '.' : 'Publicação de ' + (i.tipoDocumento || i.tipoComunicacao || 'ato') + '. Consulte os autos.';
 };
-const frase = s => { s = String(s || '').toLowerCase(); return s.charAt(0).toUpperCase() + s.slice(1); };
+export const frase = s => { s = String(s || '').toLowerCase(); return s.charAt(0).toUpperCase() + s.slice(1); };
 export function municipio(o, trib) {
   o = o.replace(/do Trabalho (?=de )/i, '');
   if (trib === 'TJSP' && /foro regional|foro central|regional [ivx]+\b/i.test(o)) return 'São Paulo';
@@ -28,15 +29,21 @@ export function municipio(o, trib) {
 }
 const area = s => /trabalh/i.test(s) ? 'Trabalhista' : /inss|previd|seguro social/i.test(s) ? 'Previdenciário' : /criminal|penal|pris[aã]o|habeas/i.test(s) && !/c[ií]vel e criminal/i.test(s) ? 'Criminal' : '';
 
-async function pega(q) {
+const BASE = 'https://comunicaapi.pje.jus.br/api/v1/';
+/** Chamada à API com novas tentativas. Em excesso de consultas ela devolve página HTML ou erro 5xx/429. */
+export async function chamaApi(caminho) {
   for (let t = 0; ; t++) {
-    let r; try { r = await fetch('https://comunicaapi.pje.jus.br/api/v1/comunicacao?' + q, { headers: { Accept: 'application/json' } }); } catch (e) { if (t > 1) throw new Error('o Comunica PJe não respondeu'); }
-    if (r && r.status === 403) throw new Error('o Comunica PJe só aceita internet do Brasil; desligue a VPN, se houver');
-    if (r && r.ok) return r.json();
-    if (t > 1) throw new Error('o Comunica PJe está fora do ar');
-    await dorme(1500);
+    let r, falha = 'o DJEN não respondeu';
+    try {
+      r = await fetch(BASE + caminho, { headers: { Accept: 'application/json' } });
+      if (r.status === 403) falha = 'o DJEN recusou o acesso; ele só aceita internet do Brasil (desligue a VPN) e limita consultas em excesso';
+      else if (r.ok) return JSON.parse(await r.text());
+    } catch (e) { /* tenta de novo */ }
+    if (t > 3) throw new Error(falha);
+    await dorme([2000, 5000, 12000, 25000][t]);
   }
 }
+const pega = q => chamaApi('comunicacao?' + q);
 /** Lê as publicações das OABs desde a data (ou todas). Nos sigilosos, só a movimentação sai daqui. */
 export async function lerPublicacoes(oabs, desde, { sigilosos = [], liberados = [] } = {}) {
   const tudo = new Map(); let faltou = 0;
@@ -49,13 +56,21 @@ export async function lerPublicacoes(oabs, desde, { sigilosos = [], liberados = 
     }
     faltou += Math.max(0, c - n); await dorme(350);
   }
+  return { itens: converte(tudo, sigilosos, liberados), faltou };
+}
+/** Todas as publicações de um processo, pelo número. */
+export async function lerProcesso(numero, sigilosos, liberados) {
+  const tudo = new Map(); let n = 0;
+  for (let p = 1; p <= 40; p++) { const d = await pega(new URLSearchParams({ numeroProcesso: numero, itensPorPagina: 50, pagina: p })), it = d.items || []; n += it.length; it.forEach(i => i.id && tudo.set(i.id, i)); if (!it.length || n >= d.count) break; await dorme(500); }
+  return converte(tudo, sigilosos, liberados);
+}
+function converte(tudo, sigilosos = [], liberados = []) {
   const sig = new Set(sigilosos), lib = new Set(liberados);
   tudo.forEach(i => { if (ehSigilo(i)) sig.add(dig(i.numero_processo)); }); lib.forEach(x => sig.delete(x));
-  const itens = [...tudo.values()].map(i => {
+  return [...tudo.values()].map(i => {
     const t = limpa(i.texto), b = { id: i.id, processo: i.numeroprocessocommascara || i.numero_processo, data: i.data_disponibilizacao, tribunal: i.siglaTribunal || '', tipo: i.tipoComunicacao || '', documento: i.tipoDocumento || '', cancelada: !!i.motivo_cancelamento };
     if (sig.has(dig(i.numero_processo))) return { ...b, sigilo: true, texto: soMovimento(i, t), hash: '', partes: [] };
     const orgao = i.nomeOrgao || '', partes = (i.destinatarios || []).map(d => ({ nome: String(d.nome || '').replace(/\s+\d{11,14}$/, ''), polo: d.polo }));
     return { ...b, texto: t, hash: i.hash || '', orgao, municipio: municipio(orgao, i.siglaTribunal), classe: frase(i.nomeClasse), area: area(orgao + ' ' + i.nomeClasse + ' ' + partes.map(p => p.nome).join(' ')), partes };
   });
-  return { itens, faltou };
 }

@@ -1,0 +1,64 @@
+// Radar da Comarca: uma linha por processo, a partir das publicações do DJEN.
+// Não guarda nome de parte, advogado nem teor: só número, vara, tipo de ação, fase estimada e último andamento.
+import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js';
+
+const sem = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+export const chaveRadar = (trib, comarca) => trib + '_' + sem(comarca).replace(/[^a-z0-9]+/g, '-');
+export const listaTribunais = async () => [...new Set((await chamaApi('comunicacao/tribunal')).flatMap(u => (u.instituicoes || []).map(i => i.sigla)))].filter(s => /^(TJ|TRF|TRT)/.test(s)).sort();
+export async function listaVaras(trib, comarca) {
+  const q = sem(comarca); if (q.length < 3) return [];
+  return (await chamaApi('orgaos/' + encodeURIComponent(trib))).filter(o => sem(o.nome).includes(q)).map(o => ({ id: o.id, nome: o.nome })).sort((a, b) => a.nome.localeCompare(b.nome));
+}
+
+/* O que o ato diz, sem copiar o texto (que traz nomes). */
+const ATOS = [[/julgo\s+(?:totalmente\s+)?procedente/i, 'pedido julgado procedente'], [/julgo\s+parcialmente\s+procedente|procedente em parte/i, 'pedido julgado procedente em parte'], [/julgo\s+(?:totalmente\s+)?improcedente/i, 'pedido julgado improcedente'],
+  [/(?:julgo|declaro)\s+extint|extin(?:to|ção) (?:o|do) (?:processo|feito)/i, 'extinção do processo'], [/homolog/i, 'homologação'], [/indefiro/i, 'pedido indeferido'], [/(?:^|[^n])defiro/i, 'pedido deferido'], [/audi[êe]ncia/i, 'menciona audiência'],
+  [/penhora|sisbajud|bloqueio de (?:valores|ativos)/i, 'penhora ou bloqueio'], [/cite-se|citem-se/i, 'determina citação'], [/arquiv(?:e-se|em-se|amento)/i, 'arquivamento'], [/contrarraz/i, 'contrarrazões'], [/contesta[çc]/i, 'contestação'], [/per[íi]cia|laudo/i, 'perícia']];
+export function resumoAto(i, t) {
+  const doc = frase(i.tipoDocumento || i.tipoComunicacao || 'Publicação').replace(/^Distribuicao de processo$/, 'Distribuição do processo');
+  const m = t.match(/movimento \(seq\. \d+\)\s*([A-ZÀ-Ú ,/-]{5,90})\s*\(/); if (m) return 'Movimento: ' + m[1].trim().toLowerCase();
+  if (/distribui/i.test(i.tipoComunicacao || '')) return 'Distribuição do processo';
+  const a = ATOS.filter(x => x[0].test(t)).slice(0, 2).map(x => x[1]), p = t.match(/prazo\s+(?:legal\s+|comum\s+|improrrog[áa]vel\s+)?de\s+(\d{1,3})/i);
+  return doc + (a.length ? ': ' + a.join(', ') : '') + (p ? '. Prazo citado: ' + (+p[1]) + ' dias' : '');
+}
+export const FASES = ['Inicial', 'Em andamento', 'Sentenciado', 'Recurso', 'Execução ou cumprimento', 'Carta precatória', 'Arquivamento', 'Pré-processual'];
+export function faseDe(i, t) {
+  const c = i.nomeClasse || '', d = (i.tipoDocumento || '') + ' ' + (i.tipoComunicacao || '');
+  if (/carta (?:precat|de ordem)/i.test(c)) return 'Carta precatória'; if (/pr[ée]-processual/i.test(c)) return 'Pré-processual';
+  if (/arquive-se|arquivem-se|arquivamento definitivo/i.test(t)) return 'Arquivamento';
+  if (/recurso|apela[çc]|agravo/i.test(c)) return 'Recurso'; if (/cumprimento de senten|execu[çc][ãa]o/i.test(c)) return 'Execução ou cumprimento';
+  if (/senten[çc]a|ac[óo]rd[ãa]o|extin[çc][ãa]o|julgamento/i.test(d) || /julgo\s+(?:\w+\s+)?(?:im)?procedente|julgo\s+extint/i.test(t)) return 'Sentenciado';
+  if (/distribui|cita[çc]/i.test(d) || /cite-se/i.test(t)) return 'Inicial'; return '';
+}
+
+/** Junta as publicações: uma entrada por processo, sempre com o andamento mais recente. */
+export function junta(mapa, itens, cont) {
+  for (const i of itens) {
+    const n = dig(i.numero_processo); if (n.length !== 20 || i.motivo_cancelamento) continue;
+    const t = limpa(i.texto), sig = ehSigilo(i), d = i.data_disponibilizacao, o = mapa.get(n) || { n, v: i.idOrgao, u: '', c: '', d: '', a: '', f: '', fd: '', s: 0 };
+    if (sig) o.s = 1;
+    if (/distribui/i.test(i.tipoComunicacao || '') && (!o.d || d < o.d)) o.d = d;
+    if (d > o.u || (d === o.u && /distribui/i.test(o.a))) { o.u = d; o.v = i.idOrgao; o.a = resumoAto(i, t); o.c = frase(i.nomeClasse) || o.c; }
+    const f = faseDe(i, t); if (f && d >= o.fd) { o.f = f; o.fd = d; }
+    if (o.s) { o.c = ''; o.f = ''; }
+    mapa.set(n, o);
+    // Estatística por tipo de ação: só totais, sem ligar a informação ao processo.
+    if (!sig) { const k = frase(i.nomeClasse) || 'Outros', x = cont[k] ||= { t: new Set(), a: new Set() }; x.t.add(n); if ((i.destinatarioadvogados || []).length) x.a.add(n); }
+  }
+}
+const soma = (s, n) => { const d = new Date(s + 'T12:00'); d.setDate(d.getDate() + n); return d.toLocaleDateString('en-CA'); };
+/** Lê uma vara no período, em janelas de 30 dias. */
+export async function lerVara(trib, id, desde, ate, mapa, cont, { passo, parar } = {}) {
+  let lidas = 0, faltou = 0;
+  for (let a = desde; a <= ate; a = soma(a, 30)) {
+    const b = soma(a, 29) < ate ? soma(a, 29) : ate; let n = 0, c = 0, vazia = 0;
+    for (let p = 1; p <= 200; p++) {
+      if (parar && parar()) return { lidas, faltou, parou: true };
+      const r = await chamaApi('comunicacao?' + new URLSearchParams({ siglaTribunal: trib, orgaoId: id, dataDisponibilizacaoInicio: a, dataDisponibilizacaoFim: b, itensPorPagina: 50, pagina: p })), it = r.items || [];
+      c = r.count || 0; n += it.length; lidas += it.length; junta(mapa, it, cont); passo && passo(lidas);
+      if (n >= c) break; if (!it.length) { if (++vazia > 2) break; p--; } await dorme(900);
+    }
+    faltou += Math.max(0, c - n); await dorme(500);
+  }
+  return { lidas, faltou };
+}
