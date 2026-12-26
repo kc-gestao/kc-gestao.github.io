@@ -1,6 +1,6 @@
 // Radar da Comarca: uma linha por processo, a partir das publicações do DJEN.
 // Não guarda nome de parte ou de advogado nem teor: só número, vara, tipo de ação, fase estimada, último andamento e se há advogado citado.
-import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js?v=6';
+import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js?v=7';
 
 const sem = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 export const chaveRadar = (trib, comarca) => trib + '_' + sem(comarca).replace(/[^a-z0-9]+/g, '-');
@@ -31,6 +31,12 @@ export function faseDe(i, t) {
   if (/distribui|cita[çc]/i.test(d) || /cite-se/i.test(t)) return 'Inicial'; return '';
 }
 
+/** Valor em R$ citado no texto: o valor da causa, quando aparece; senão, o maior valor citado. */
+export function valorDe(t) {
+  const num = x => +x.replace(/\./g, '').replace(',', '.'), N = '(\\d{1,3}(?:\\.\\d{3})+(?:,\\d{2})?|\\d+(?:,\\d{2})?)';
+  const c = t.match(new RegExp('(?:[àa]\\s+causa\\s+o\\s+valor|valor\\s+(?:atribu[íi]do\\s+|dado\\s+)?(?:à|a|da)\\s+(?:causa|a[çc][ãa]o))[^$]{0,40}?R\\$\\s*' + N, 'i')); if (c && num(c[1]) > 0) return [num(c[1]), 1];
+  const l = [...t.matchAll(new RegExp('R\\$\\s*' + N, 'g'))].map(m => num(m[1])).filter(x => x > 0); return l.length ? [Math.max(...l), 0] : null;
+}
 /** Junta as publicações: uma entrada por processo, sempre com o andamento mais recente. */
 export function junta(mapa, itens, cont) {
   for (const i of itens) {
@@ -41,8 +47,9 @@ export function junta(mapa, itens, cont) {
     if ((i.destinatarioadvogados || []).length) o.g = 2; else if (!o.g && !/distribui/i.test(i.tipoComunicacao || '')) o.g = 1;
     if (/distribui/i.test(i.tipoComunicacao || '') && (!o.d || d < o.d)) o.d = d;
     if (d > o.u || (d === o.u && /distribui/i.test(o.a))) { o.u = d; o.v = i.idOrgao; o.a = resumoAto(i, t); o.c = frase(i.nomeClasse) || o.c; }
+    const w = sig ? null : valorDe(t); if (w && (w[1] > (o.rc || 0) || (w[1] === (o.rc || 0) && w[0] > (o.r || 0)))) { o.r = w[0]; o.rc = w[1]; }
     const f = faseDe(i, t); if (f && d >= o.fd) { o.f = f; o.fd = d; }
-    if (o.s) { o.c = ''; o.f = ''; }
+    if (o.s) { o.c = ''; o.f = ''; delete o.r; delete o.rc; }
     mapa.set(n, o);
     // Estatística por tipo de ação: totais.
     if (!sig) { const k = frase(i.nomeClasse) || 'Outros', x = cont[k] ||= { t: new Set(), a: new Set() }; x.t.add(n); if ((i.destinatarioadvogados || []).length) x.a.add(n); }
