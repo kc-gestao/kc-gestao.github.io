@@ -1,6 +1,7 @@
 // Servidor do WhatsApp do escritório (Cloudflare Worker + D1). Nenhuma senha fica neste arquivo.
-// Segredos: WA_TOKEN, APP_SECRET, VERIFY_TOKEN. Variáveis: PHONE_ID, EMAILS (separados por vírgula). Banco D1: DB.
+// Segredos: WA_TOKEN, APP_SECRET. Variáveis: PHONE_ID, EMAILS (separados por vírgula). Banco D1: DB.
 const PROJETO = 'crm-escritorio-4f6f6', ORIGEM = 'https://kc-gestao.github.io', GRAPH = 'https://graph.facebook.com/v25.0/';
+const PALAVRA = 'kc-atendimento'; // só confirma o endereço na Meta; não dá acesso a nada
 const TABELAS = [
   'CREATE TABLE IF NOT EXISTS conv (fone TEXT PRIMARY KEY, nome TEXT, texto TEXT, ts INTEGER, entrada INTEGER DEFAULT 0, novas INTEGER DEFAULT 0, anuncio TEXT)',
   'CREATE TABLE IF NOT EXISTS msg (id TEXT PRIMARY KEY, fone TEXT, ts INTEGER, dir TEXT, tipo TEXT, texto TEXT, midia TEXT, nome TEXT, st TEXT, quem TEXT)',
@@ -86,7 +87,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     try {
       if (p === '/privacidade') return new Response(POLITICA, { headers: { 'content-type': 'text/html; charset=utf-8' } });
-      if (p === '/webhook' && req.method === 'GET') return env.VERIFY_TOKEN && url.searchParams.get('hub.verify_token') === env.VERIFY_TOKEN ? new Response(url.searchParams.get('hub.challenge') || '') : new Response('', { status: 403 });
+      if (p === '/webhook' && req.method === 'GET') return url.searchParams.get('hub.verify_token') === PALAVRA ? new Response(url.searchParams.get('hub.challenge') || '') : new Response('', { status: 403 });
       if (p === '/webhook' && req.method === 'POST') {
         const corpo = await req.arrayBuffer(); if (!await daMeta(corpo, req.headers.get('x-hub-signature-256'), env)) return new Response('', { status: 401 });
         await recebe(JSON.parse(new TextDecoder().decode(corpo)), env); return new Response('ok');
