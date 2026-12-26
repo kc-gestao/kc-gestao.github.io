@@ -1,6 +1,6 @@
 // Radar da Comarca: uma linha por processo, a partir das publicações do DJEN.
 // Não guarda nome de parte ou de advogado nem teor: só número, vara, tipo de ação, fase estimada, último andamento e se há advogado citado.
-import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js?v=10';
+import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js?v=11';
 
 const sem = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 export const chaveRadar = (trib, comarca) => trib + '_' + sem(comarca).replace(/[^a-z0-9]+/g, '-');

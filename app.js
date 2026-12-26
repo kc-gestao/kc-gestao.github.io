@@ -2,9 +2,9 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes, lerProcesso } from './djen.js?v=10';
-import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=10';
-import { ligaZap, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone, anexaZap, tiraAnexo, trocaEmo, semCita, corrigeZap, poeEmo } from './zap.js?v=10';
+import { lerPublicacoes, lerProcesso } from './djen.js?v=11';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=11';
+import { ligaZap, papelZap, atendeZap, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone, anexaZap, tiraAnexo, trocaEmo, semCita, corrigeZap, poeEmo } from './zap.js?v=11';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -36,6 +36,7 @@ const VISTAS = { inicio: 'Início', leads: 'Leads', whatsapp: 'WhatsApp', proces
 
 /* ---------- estado ---------- */
 const vazio = () => ({ leads: [], proc: [], mov: [], cfg: {}, pronto: new Set() });
+let papel = ''; const pronta = () => S.pronto.size === 4 || papel === 'comum';
 let S = vazio(), U = { f: {}, fl: '', fm: 'nao', lim: 60, sync: '' }, v = 'inicio', user = null, soltar = [], buscando = false;
 
 const ref = (c, id) => doc(db, c, String(id));
@@ -51,10 +52,13 @@ $('#entrar').onclick = async () => {
       : e.code === 'auth/unauthorized-domain' ? 'Este endereço ainda não foi liberado no login.' : 'A entrada não foi concluída. Tente de novo.';
   }
 };
-onAuthStateChanged(auth, u => {
-  soltar.forEach(f => f()); soltar = []; S = vazio(); RD.salvas = []; RD.linhas = null; RD.id = ''; RD.parar = true; saiZap(); for (const x in FZ) delete FZ[x]; user = u; $('#car').hidden = true;
+onAuthStateChanged(auth, async u => {
+  soltar.forEach(f => f()); soltar = []; S = vazio(); RD.salvas = []; RD.linhas = null; RD.id = ''; RD.parar = true; saiZap(); for (const x in FZ) delete FZ[x]; user = u; papel = ''; $('#car').hidden = true;
   if (!u) { $('#d').close(); return des(); }
   $('#car').hidden = false;
+  // acesso comum: só WhatsApp, sem abrir o banco do escritório (que a regra do Firestore também recusa)
+  const pp = await Promise.race([papelZap().catch(() => ''), new Promise(r => setTimeout(r, 6000, ''))]); if (user !== u) return;
+  if (pp === 'comum') { papel = pp; v = 'whatsapp'; $('#car').hidden = true; des(); return rodaZap(naZap); }
   const ouve = (col, campo) => onSnapshot(collection(db, col), q => {
     S[campo] = q.docs.map(d => ({ ...d.data(), id: d.id })); chegou(campo);
   }, negado);
@@ -262,11 +266,11 @@ const T = {
 };
 function nav() {
   const b = { leads: S.leads.filter(l => l.etapa === 'Novo').length, movimentacoes: naoLidas().length, whatsapp: novasZap() };
-  $('#nav').innerHTML = `<div class="l">Kélita Cavalcante Advocacia</div>` + Object.entries(VISTAS).map(([k, t]) => `<a href="#${k}"${k === v ? ' aria-current="page"' : ''}>${k === 'movimentacoes' && innerWidth <= 860 ? 'Moviment.' : t}${b[k] ? `<b>${b[k]}</b>` : ''}</a>`).join('') + `<div class="q">${E(user.displayName || user.email)}<br><button data-a="sair">Sair</button></div>`;
+  $('#nav').innerHTML = `<div class="l">Kélita Cavalcante Advocacia</div>` + Object.entries(VISTAS).filter(([k]) => papel !== 'comum' || k === 'whatsapp').map(([k, t]) => `<a href="#${k}"${k === v ? ' aria-current="page"' : ''}>${k === 'movimentacoes' && innerWidth <= 860 ? 'Moviment.' : t}${b[k] ? `<b>${b[k]}</b>` : ''}</a>`).join('') + `<div class="q">${E(user.displayName || user.email)}<br><button data-a="sair">Sair</button></div>`;
   const nv = $('#nav'), at = nv.querySelector('[aria-current]'); if (at) nv.scrollLeft = at.offsetLeft - 120;
 }
 const naZap = () => v === 'whatsapp', so = f => String(f || '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '').replace(/^(\d\d)9(\d{8})$/, '$1$2');
-ligaZap({ token: () => { if (!user) throw new Error('entre de novo'); return user.getIdToken(); }, temLead: f => S.leads.some(l => so(l.fone) && so(l.fone) === so(f)), mudou: () => user && S.pronto.size === 4 && nav(), ficha: fichaZ });
+ligaZap({ token: () => { if (!user) throw new Error('entre de novo'); return user.getIdToken(); }, temLead: f => S.leads.some(l => so(l.fone) && so(l.fone) === so(f)), mudou: () => user && pronta() && nav(), ficha: fichaZ, comum: () => papel === 'comum', eu: () => user?.email || '' });
 const leadDe = f => S.leads.find(l => so(l.fone) && so(l.fone) === so(f)), FZ = {};
 function fichaZ(c) {
   const l = leadDe(c.fone), p = { nome: c.nome || '', cidade: '', area: 'Outra', etapa: 'Novo', resumo: '', prox: '', lgpd: 'Pendente', origem: c.anuncio ? 'Anúncio Meta' : 'WhatsApp direto', nota: '', ...(l || {}), ...(FZ[c.fone] || {}) }, h = ((l || {}).hist || []).slice(-4).reverse();
@@ -279,14 +283,14 @@ const foco = () => { des(); const t = $('#zt'); if (t) { t.focus(); t.setSelecti
 const anexa = a => anexaZap(a).then(foco).catch(e => aviso(e.message));
 document.addEventListener('keydown', ev => { if (ev.target.id === 'zt' && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (!ev.repeat) ev.target.form.requestSubmit(); } });
 document.addEventListener('paste', ev => { const a = ev.target.id === 'zt' && ev.clipboardData.files[0]; if (a) { ev.preventDefault(); anexa(a); } });
-document.addEventListener('change', ev => { if (ev.target.id === 'zarq' && ev.target.files[0]) anexa(ev.target.files[0]); });
+document.addEventListener('change', ev => { if (ev.target.id === 'zat') { const c = atual(); if (c) atendeZap(c.fone, ev.target.value, naZap).then(() => { des(); aviso('Atendente salvo'); }).catch(e => { des(); aviso(e.message); }); return; } if (ev.target.id === 'zarq' && ev.target.files[0]) anexa(ev.target.files[0]); });
 function des() {
-  const on = !!user && S.pronto.size === 4; $('#login').hidden = !!user; $('#app').hidden = !on; if (!on) return;
+  const on = !!user && pronta(); $('#login').hidden = !!user; $('#app').hidden = !on; if (!on) return;
   const a = document.activeElement, id = a && a.id, ps = id && (a.type === 'search' || id === 'zt') ? a.selectionStart : null, fx = $('.fun')?.scrollLeft || 0;
   const zr = $('#zm')?.scrollTop, zf = $('.wf')?.scrollTop; nav(); $('#v').innerHTML = T[v](); if (zr != null && $('#zm')) $('#zm').scrollTop = zr; if (zf && $('.wf')) $('.wf').scrollTop = zf; if ($('.fun')) $('.fun').scrollLeft = fx;
   if (id && $('#' + CSS.escape(id))) { const e = $('#' + CSS.escape(id)); e.focus(); if (ps != null) e.setSelectionRange(ps, ps); }
 }
-function rota() { const h = location.hash.slice(1); v = VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); entraRadar(); if (naZap()) rodaZap(naZap); }
+function rota() { const h = location.hash.slice(1); v = papel === 'comum' ? 'whatsapp' : VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); entraRadar(); if (naZap()) rodaZap(naZap); }
 let tm; function aviso(t) { const a = $('#av'); a.textContent = t; a.hidden = false; clearTimeout(tm); tm = setTimeout(() => a.hidden = true, 3200); }
 
 /* ---------- fichas ---------- */
@@ -365,5 +369,5 @@ let ar; document.addEventListener('dragstart', e => { const l = e.target.closest
 document.addEventListener('dragover', e => { const c = e.target.closest?.('.col'); document.querySelectorAll('.col.on').forEach(x => x !== c && x.classList.remove('on')); if (c && ar) { e.preventDefault(); c.classList.add('on'); } });
 document.addEventListener('drop', e => { const c = e.target.closest?.('.col'); if (c && ar) { e.preventDefault(); mover(ar, c.dataset.e); } ar = null; });
 document.addEventListener('dragend', () => { ar = null; document.querySelectorAll('.col.on').forEach(x => x.classList.remove('on')); });
-addEventListener('hashchange', rota); addEventListener('resize', () => user && S.pronto.size === 4 && nav());
+addEventListener('hashchange', rota); addEventListener('resize', () => user && pronta() && nav());
 v = VISTAS[location.hash.slice(1)] ? location.hash.slice(1) : 'inicio';

@@ -1,5 +1,5 @@
 // Servidor do WhatsApp do escritório (Cloudflare Worker + D1). Nenhuma senha fica neste arquivo.
-// Segredos: WA_TOKEN, APP_SECRET. Variáveis: PHONE_ID, EMAILS (separados por vírgula). Banco D1: DB.
+// Segredos: WA_TOKEN, APP_SECRET. Variáveis: PHONE_ID, EMAILS (acesso geral) e COMUNS (só ler e responder), separados por vírgula; NOMES (email:Nome, ...). Banco D1: DB.
 const PROJETO = 'crm-escritorio-4f6f6', ORIGEM = 'https://kc-gestao.github.io', GRAPH = 'https://graph.facebook.com/v25.0/';
 const PALAVRA = 'kc-atendimento'; // só confirma o endereço na Meta; não dá acesso a nada
 const TABELAS = [
@@ -8,7 +8,7 @@ const TABELAS = [
   'CREATE INDEX IF NOT EXISTS msg_fone ON msg (fone, ts)',
 ];
 let pronto = false, chaves = { ate: 0, l: [] };
-const banco = async env => { if (!pronto) { await env.DB.batch(TABELAS.map(t => env.DB.prepare(t))); pronto = true; } return env.DB; };
+const banco = async env => { if (!pronto) { await env.DB.batch(TABELAS.map(t => env.DB.prepare(t))); try { await env.DB.prepare('ALTER TABLE conv ADD COLUMN atende TEXT').run(); } catch { /* coluna já existe */ } pronto = true; } return env.DB; };
 const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
 const js = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': ORIGEM, 'access-control-allow-headers': 'authorization,content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS', vary: 'origin' } });
 
@@ -17,11 +17,11 @@ async function quem(req, env) {
   try {
     const t = (req.headers.get('authorization') || '').replace(/^Bearer /, ''), [h, p, s] = t.split('.'), dec = x => JSON.parse(new TextDecoder().decode(b64(x))), H = dec(h), P = dec(p), ag = Date.now() / 1000;
     if (H.alg !== 'RS256' || P.aud !== PROJETO || P.iss !== 'https://securetoken.google.com/' + PROJETO || !(P.exp > ag) || !(P.iat <= ag + 60) || !P.sub || P.email_verified !== true) return null;
-    if (!String(env.EMAILS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean).includes(String(P.email).toLowerCase())) return null;
+    const esta = l => String(l || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean).includes(String(P.email).toLowerCase()), papel = esta(env.EMAILS) ? 'geral' : esta(env.COMUNS) ? 'comum' : ''; if (!papel) return null;
     if (Date.now() > chaves.ate || !chaves.l.some(k => k.kid === H.kid)) chaves = { ate: Date.now() + 36e5, l: (await (await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')).json()).keys };
     const k = chaves.l.find(k => k.kid === H.kid); if (!k) return null;
     const c = await crypto.subtle.importKey('jwk', { kty: k.kty, n: k.n, e: k.e }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
-    return await crypto.subtle.verify('RSASSA-PKCS1-v1_5', c, b64(s), new TextEncoder().encode(h + '.' + p)) ? P.email : null;
+    return await crypto.subtle.verify('RSASSA-PKCS1-v1_5', c, b64(s), new TextEncoder().encode(h + '.' + p)) ? { email: P.email, papel } : null;
   } catch { return null; }
 }
 /** Confere se o aviso veio mesmo da Meta. */
@@ -58,7 +58,10 @@ async function recebe(j, env) {
   }
   if (q.length) await db.batch(q);
 }
-async function api(req, env, url, email) {
+const lista = l => String(l || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean);
+function usuarios(env) { const n = Object.fromEntries(String(env.NOMES || '').split(',').map(x => x.split(':').map(y => y.trim())).filter(x => x[1]).map(([e, t]) => [e.toLowerCase(), t])); return [...new Set([...lista(env.EMAILS), ...lista(env.COMUNS)])].map(e => ({ email: e, nome: n[e] || e.split('@')[0] })); }
+async function api(req, env, url, { email, papel }) {
+  if (url.pathname === '/api/eu') return js({ papel, usuarios: usuarios(env) });
   const db = await banco(env), rota = url.pathname.slice(5);
   if (req.method === 'GET') {
     if (rota === 'conversas') return js((await db.prepare('SELECT * FROM conv ORDER BY ts DESC LIMIT 300').all()).results);
@@ -73,6 +76,12 @@ async function api(req, env, url, email) {
     const o = /^multipart\//.test(req.headers.get('content-type') || '') ? Object.fromEntries(await req.formData()) : await req.json().catch(() => ({})), fone = String(o.fone || ''), c = await db.prepare('SELECT * FROM conv WHERE fone=?').bind(fone).first();
     if (!c) return js({ erro: 'Conversa não encontrada.' }, 404);
     if (rota === 'lida') { await db.prepare('UPDATE conv SET novas=0 WHERE fone=?').bind(fone).run(); return js({ ok: 1 }); }
+    if (rota === 'apagar' && papel !== 'geral') return js({ erro: 'Só o acesso geral pode apagar conversas.' }, 403);
+    if (rota === 'atende') {
+      if (papel !== 'geral') return js({ erro: 'Só o acesso geral pode escolher o atendente.' }, 403);
+      const a = String(o.atende || '').toLowerCase(); if (a && !usuarios(env).some(x => x.email === a)) return js({ erro: 'Usuário não encontrado.' }, 400);
+      await db.prepare('UPDATE conv SET atende=? WHERE fone=?').bind(a || null, fone).run(); return js({ ok: 1 });
+    }
     if (rota === 'apagar') { await db.batch([db.prepare('DELETE FROM msg WHERE fone=?').bind(fone), db.prepare('DELETE FROM conv WHERE fone=?').bind(fone)]); return js({ ok: 1 }); }
     if (rota === 'enviar') {
       const texto = String(o.texto || '').trim(), arq = o.arquivo && typeof o.arquivo === 'object' ? o.arquivo : null; if ((!texto && !arq) || texto.length > (arq ? 1024 : 4096)) return js({ erro: arq ? 'A legenda do anexo pode ter até 1.024 caracteres.' : 'Escreva uma mensagem de até 4.096 caracteres.' }, 400);
@@ -108,7 +117,7 @@ export default {
       }
       if (p.startsWith('/api/')) {
         if (req.method === 'OPTIONS') return js({});
-        const email = await quem(req, env); return email ? await api(req, env, url, email) : js({ erro: 'Sem acesso.' }, 401);
+        const u = await quem(req, env); return u ? await api(req, env, url, u) : js({ erro: 'Sem acesso.' }, 401);
       }
       return new Response('', { status: 404 });
     } catch (e) { console.error(e.message); return p.startsWith('/api/') ? js({ erro: 'O servidor falhou. Tente de novo.' }, 500) : new Response('', { status: 500 }); }
