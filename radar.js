@@ -1,5 +1,5 @@
 // Radar da Comarca: uma linha por processo, a partir das publicações do DJEN.
-// Não guarda nome de parte, advogado nem teor: só número, vara, tipo de ação, fase estimada e último andamento.
+// Não guarda nome de parte ou de advogado nem teor: só número, vara, tipo de ação, fase estimada, último andamento e se há advogado citado.
 import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js';
 
 const sem = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
@@ -35,14 +35,16 @@ export function faseDe(i, t) {
 export function junta(mapa, itens, cont) {
   for (const i of itens) {
     const n = dig(i.numero_processo); if (n.length !== 20 || i.motivo_cancelamento) continue;
-    const t = limpa(i.texto), sig = ehSigilo(i), d = i.data_disponibilizacao, o = mapa.get(n) || { n, v: i.idOrgao, u: '', c: '', d: '', a: '', f: '', fd: '', s: 0 };
+    const t = limpa(i.texto), sig = ehSigilo(i), d = i.data_disponibilizacao, o = mapa.get(n) || { n, v: i.idOrgao, u: '', c: '', d: '', a: '', f: '', fd: '', s: 0, g: 0 };
     if (sig) o.s = 1;
+    // Advogado: 2 = alguma publicação cita; 1 = há publicação e nenhuma cita; 0 = só a distribuição foi publicada.
+    if ((i.destinatarioadvogados || []).length) o.g = 2; else if (!o.g && !/distribui/i.test(i.tipoComunicacao || '')) o.g = 1;
     if (/distribui/i.test(i.tipoComunicacao || '') && (!o.d || d < o.d)) o.d = d;
     if (d > o.u || (d === o.u && /distribui/i.test(o.a))) { o.u = d; o.v = i.idOrgao; o.a = resumoAto(i, t); o.c = frase(i.nomeClasse) || o.c; }
     const f = faseDe(i, t); if (f && d >= o.fd) { o.f = f; o.fd = d; }
     if (o.s) { o.c = ''; o.f = ''; }
     mapa.set(n, o);
-    // Estatística por tipo de ação: só totais, sem ligar a informação ao processo.
+    // Estatística por tipo de ação: totais.
     if (!sig) { const k = frase(i.nomeClasse) || 'Outros', x = cont[k] ||= { t: new Set(), a: new Set() }; x.t.add(n); if ((i.destinatarioadvogados || []).length) x.a.add(n); }
   }
 }
