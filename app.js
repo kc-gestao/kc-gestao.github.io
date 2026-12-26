@@ -2,8 +2,8 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes, lerProcesso } from './djen.js?v=4';
-import { chaveRadar, listaTribunais, listaVaras, lerVara, FASES } from './radar.js?v=4';
+import { lerPublicacoes, lerProcesso } from './djen.js?v=5';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=5';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -175,10 +175,20 @@ function telaRadar() {
   h += `<div class="fil rf"><label>Número<input id="rfq" type="search" data-r="q" value="${E(f.q)}" inputmode="numeric"></label>${sel('v', 'Vara', '<option value="">Todas</option>' + m.varas.map(x => `<option value="${E(x.id)}"${f.v === String(x.id) ? ' selected' : ''}>${E(curto(x.nome))}</option>`).join(''))}${sel('c', 'Tipo de ação', op(un('c'), f.c, 'Todos'))}${sel('f', 'Fase (estimada)', op(FASES, f.f, 'Todas'))}${sel('g', 'Advogado', [['', 'Todos'], ['1', 'Sem advogado citado'], ['2', 'Com advogado citado'], ['0', 'Sem informação']].map(([k, t]) => `<option value="${k}"${(f.g || '') === k ? ' selected' : ''}>${t}</option>`).join(''))}${sel('a', 'Último ato', op(at, f.a, 'Todos'))}
   ${sel('ord', 'Considerar a data de', `<option value="u"${f.ord === 'u' ? ' selected' : ''}>Último andamento</option><option value="d"${f.ord === 'd' ? ' selected' : ''}>Distribuição</option>`)}<label>De<input id="rfde" type="date" data-r="de" value="${E(f.de)}"></label><label>Até<input id="rfat" type="date" data-r="at" value="${E(f.at)}"></label></div>
   <p class="acts" style="margin:0 0 12px"><b>${pl(r.length, 'processo', 'processos')}</b> de ${RD.linhas.length}. "Sem advogado citado" vale para as publicações lidas; confira nos autos. Atualizado em ${E(new Date(m.atualizado).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' }))}.</p>
-  ${r.length ? `<table><thead><tr><th>Processo</th><th>Vara</th><th>Tipo de ação</th><th>Fase</th><th>Último andamento</th><th></th></tr></thead><tbody>${r.slice(0, RD.lim).map(x => `<tr><td><strong class="nn">${mask(x.n)}</strong>${x.d ? `<br><small>Distribuído em ${br(x.d)}</small>` : ''}</td><td>${x.s ? '' : `<small>${E(curto(nv.get(String(x.v)) || ''))}</small>`}</td><td>${x.s ? 'Sigiloso' : E(x.c) + `<br><small>${['', 'Sem advogado citado', 'Com advogado'][x.g || 0]}</small>`}</td><td>${x.s ? '' : E(x.f || 'Em andamento')}</td><td><small>${br(x.u)}</small><br>${E(x.s ? x.a.split(':')[0] : x.a)}</td><td><button class="b g" data-a="${tem.has(x.n) ? 'p' : 'rcad'}:${x.n}">${tem.has(x.n) ? 'Ver processo' : 'Cadastrar processo'}</button></td></tr>`).join('')}</tbody></table>${r.length > RD.lim ? '<div class="acts"><button class="b g" data-a="rmais">Mostrar mais</button></div>' : ''}` : vz('Nenhum processo com esses filtros.')}`;
+  ${r.length ? `<table><thead><tr><th>Processo</th><th>Vara</th><th>Tipo de ação</th><th>Fase</th><th>Último andamento</th><th></th></tr></thead><tbody>${r.slice(0, RD.lim).map(x => `<tr><td><strong class="nn">${mask(x.n)}</strong>${x.d ? `<br><small>Distribuído em ${br(x.d)}</small>` : ''}</td><td>${x.s ? '' : `<small>${E(curto(nv.get(String(x.v)) || ''))}</small>`}</td><td>${x.s ? 'Sigiloso' : E(x.c) + `<br><small>${['', 'Sem advogado citado', 'Com advogado'][x.g || 0]}</small>`}</td><td>${x.s ? '' : E(x.f || 'Em andamento')}</td><td><small>${br(x.u)}</small><br>${E(x.s ? x.a.split(':')[0] : x.a)}</td><td><button class="b g" data-a="${tem.has(x.n) ? 'p' : 'rcad'}:${x.n}">${tem.has(x.n) ? 'Ver processo' : 'Cadastrar processo'}</button>${tem.has(x.n) ? '' : `<button class="b g pv" data-a="rver:${x.n}">Ver andamentos</button>`}</td></tr>`).join('')}</tbody></table>${r.length > RD.lim ? '<div class="acts"><button class="b g" data-a="rmais">Mostrar mais</button></div>' : ''}` : vz('Nenhum processo com esses filtros.')}`;
   const es = Object.entries(m.est || {}).filter(([, e]) => e.t >= 5).map(([c, e]) => [c, e.t, Math.round((e.t - e.a) / e.t * 100)]).sort((a, b) => b[1] - a[1]).slice(0, 12), mx = Math.max(1, ...es.map(e => e[1]));
   if (es.length) h += `<section style="margin-top:38px"><h2>O que mais corre em ${E(m.comarca)}</h2><p style="margin:8px 0 14px"><small>Total de processos por tipo de ação e, ao lado, em quantos por cento nenhuma publicação lida trazia advogado. É uma estimativa para orientar conteúdo e anúncios.</small></p>${es.map(([c, t, s]) => `<div class="br r3"><span>${E(c)}</span><span><i style="width:${t / mx * 100}%"></i></span><b>${t}</b><small>${s}% sem advogado</small></div>`).join('')}</section>`;
   return h;
+}
+async function fichaPrevia(n) {
+  const x = (RD.linhas || []).find(x => x.n === n); if (!x) return;
+  const topo = cab(x.s ? 'Processo sigiloso' : x.c || 'Processo', mask(n)), pe = `<div class="acts" style="margin-top:22px"><button class="b" data-a="rcad:${n}">Cadastrar processo</button></div>`;
+  abre(topo + `<div id="pv" data-n="${n}" role="status">${vz('Buscando os últimos andamentos...')}</div>` + pe);
+  let h; try {
+    const p = await previa(n);
+    h = p.l.length ? p.l.map(m => `<div class="h"><small>${br(m.data)}</small><br><strong>${E(m.ato)}</strong>${m.texto ? `<p style="margin-top:6px">${E(m.texto)}</p>` : ''}</div>`).join('') + `<p style="margin-top:14px"><small>${p.sigilo ? 'Processo sigiloso: só o andamento aparece.' : `Mostrando ${p.l.length} de ${pl(p.total, 'publicação', 'publicações')}. Nomes e dados pessoais ficam ocultos até o cadastro.`}</small></p>` : vz('O DJEN não trouxe publicações deste processo.');
+  } catch (e) { h = vz('Não consegui buscar: ' + E(e.message) + '.'); }
+  const e = $('#pv'); if (e && e.dataset.n === n) e.innerHTML = h;
 }
 function fichaCad(n) {
   const x = (RD.linhas || []).find(x => x.n === n); if (!x) return;
@@ -297,7 +307,7 @@ document.addEventListener('click', ev => {
   const a = b.dataset.a, i = a.indexOf(':'), k = i < 0 ? a : a.slice(0, i), x = a.slice(i + 1);
   if (k === 'l') fichaL(x); if (k === 'p') fichaP(x); if (k === 'novo') fichaL(); if (k === 'novop') fichaP(); if (k === 'fecha') D.close(); if (k === 'sair') signOut(auth); if (k === 'copia') copia();
   if (k === 'buscar') buscar(true); if (k === 'mais') { U.lim += 60; des(); }
-  if (k === 'rabre') abrirRadar(x); if (k === 'ratual') lerRadar(true); if (k === 'rler') lerRadar(false); if (k === 'rmais') { RD.lim += 60; des(); } if (k === 'rcad') fichaCad(x);
+  if (k === 'rabre') abrirRadar(x); if (k === 'ratual') lerRadar(true); if (k === 'rler') lerRadar(false); if (k === 'rmais') { RD.lim += 60; des(); } if (k === 'rcad') fichaCad(x); if (k === 'rver') fichaPrevia(x);
   if (k === 'rparar') { RD.parar = true; rdiz('Parando e salvando...'); }
   if (k === 'rtodas') { RD.sel = new Set(RD.sel.size === RD.varas.length ? [] : RD.varas.map(v => v.id)); des(); }
   if (k === 'rvaras') { b.disabled = true; rdiz('Buscando as varas...'); listaVaras(RD.trib, RD.com).then(l => { RD.varas = l; RD.sel = new Set(l.map(v => v.id)); rdiz(''); des(); }).catch(e => { rdiz('Não consegui listar: ' + e.message + '.'); des(); }); }

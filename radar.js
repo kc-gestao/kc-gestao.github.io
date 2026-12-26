@@ -1,6 +1,6 @@
 // Radar da Comarca: uma linha por processo, a partir das publicações do DJEN.
 // Não guarda nome de parte ou de advogado nem teor: só número, vara, tipo de ação, fase estimada, último andamento e se há advogado citado.
-import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js?v=4';
+import { chamaApi, limpa, ehSigilo, frase, dig, dorme } from './djen.js?v=5';
 
 const sem = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 export const chaveRadar = (trib, comarca) => trib + '_' + sem(comarca).replace(/[^a-z0-9]+/g, '-');
@@ -63,4 +63,27 @@ export async function lerVara(trib, id, desde, ate, mapa, cont, { passo, parar }
     faltou += Math.max(0, c - n); await dorme(500);
   }
   return { lidas, faltou };
+}
+
+/* ---------- prévia dos últimos andamentos ---------- */
+const semAcento = { a: '[aáàâãä]', e: '[eéèêë]', i: '[iíìîï]', o: '[oóòôõö]', u: '[uúùûü]', c: '[cç]', n: '[nñ]' };
+const padrao = n => sem(n).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/[aeioucn]/g, x => semAcento[x]).replace(/\s+/g, '\\s+');
+/** Troca nomes e dados pessoais por marcadores. É o melhor possível: nome citado só no meio do texto pode passar. */
+export function oculta(t, i) {
+  const troca = (l, m) => l.filter(n => sem(n).length > 3).sort((a, b) => b.length - a.length).forEach(n => { t = t.replace(new RegExp(padrao(n), 'gi'), m); });
+  troca((i.destinatarioadvogados || []).map(a => (a.advogado || {}).nome || ''), '[advogado]');
+  troca((i.destinatarios || []).map(d => String(d.nome || '').replace(/\s+\d{11,14}$/, '')), '[parte]');
+  return t.replace(/\b(autora?|r[ée]u|r[ée]|requerente|requerid[oa]|exequente|executad[oa]|reclamante|reclamad[oa]|impetrante|impetrad[oa]|recorrente|recorrid[oa]|apelante|apelad[oa]|embargante|embargad[oa]|polo ativo|polo passivo)(\(?[as]?\)?\s*:\s*)(?!\[)[A-ZÀ-Ú][^:;\n]{3,80}?(?=\s+(?:[A-ZÀ-Ú][a-zà-ú]+\s*:|ADV|OAB|R[ÉE]U|REQ|EXEC|DESPACHO|DECIS|SENTEN|ATO |Vistos|-|–)|[;.\n]|$)/gi, '$1$2[parte]')
+    .replace(/\bADV(?:OGAD[OA])?(?:\([AS]+\))?\s*:\s*(?!\[)[^:;]{3,70}?\(OAB[^)]*\)/gi, 'ADV: [advogado]').replace(/\(?OAB\s*(?:\/?\s*[A-Z]{2})?\s*(?:n[º°.]*\s*)?[\d.]+(?:-?[A-Z])?(?:\s*\/\s*[A-Z]{2})?\)?/g, '')
+    .replace(/\b\d{3}\.?\d{3}\.?\d{3}-\d{2}\b|\b\d{2}\.?\d{3}\.?\d{3}\/\d{4}-?\d{2}\b/g, '[documento]').replace(/[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g, '[e-mail]').replace(/(?:\+?55\s*)?\(?\d{2}\)?\s*9?\s?\d{4}[-\s.]\d{4}\b/g, '[telefone]').replace(/\s+/g, ' ').trim();
+}
+/** Os últimos andamentos publicados de um processo, para olhar antes de cadastrar. */
+export async function previa(n, quantos = 2) {
+  const r = await chamaApi('comunicacao?' + new URLSearchParams({ numeroProcesso: n, itensPorPagina: 50, pagina: 1 }));
+  const l = (r.items || []).filter(i => !i.motivo_cancelamento).sort((a, b) => b.data_disponibilizacao.localeCompare(a.data_disponibilizacao) || b.id - a.id), sig = l.some(ehSigilo), vistos = new Set(), out = [];
+  for (const i of l) {
+    const t = limpa(i.texto), k = i.data_disponibilizacao + t; if (vistos.has(k)) continue; vistos.add(k);
+    const x = oculta(t, i); out.push({ data: i.data_disponibilizacao, ato: sig ? resumoAto(i, '') : resumoAto(i, t), texto: sig ? '' : x.length > 900 ? x.slice(0, 900).trimEnd() + '...' : x }); if (out.length >= quantos) break;
+  }
+  return { sigilo: sig, total: r.count || 0, l: out };
 }
