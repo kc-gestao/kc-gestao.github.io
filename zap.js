@@ -1,5 +1,5 @@
 // Aba WhatsApp: fala com o servidor do escritório, que só responde a quem fez login.
-export const SERVIDOR = ''; // endereço do servidor, preenchido quando ele for publicado
+export const SERVIDOR = 'https://kc-atendimento.marcusalves2703.workers.dev';
 const E = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt() + ';'), $ = s => document.querySelector(s);
 const hora = t => { const d = new Date(t), h = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }); return d.toDateString() === new Date().toDateString() ? h : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) + ' ' + h; };
 export const fone = f => { const m = String(f).match(/^55(\d\d)(\d{4,5})(\d{4})$/); return m ? `(${m[1]}) ${m[2]}-${m[3]}` : '+' + f; };
