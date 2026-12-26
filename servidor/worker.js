@@ -1,0 +1,101 @@
+// Servidor do WhatsApp do escritório (Cloudflare Worker + D1). Nenhuma senha fica neste arquivo.
+// Segredos: WA_TOKEN, APP_SECRET, VERIFY_TOKEN. Variáveis: PHONE_ID, EMAILS (separados por vírgula). Banco D1: DB.
+const PROJETO = 'crm-escritorio-4f6f6', ORIGEM = 'https://kc-gestao.github.io', GRAPH = 'https://graph.facebook.com/v25.0/';
+const TABELAS = [
+  'CREATE TABLE IF NOT EXISTS conv (fone TEXT PRIMARY KEY, nome TEXT, texto TEXT, ts INTEGER, entrada INTEGER DEFAULT 0, novas INTEGER DEFAULT 0, anuncio TEXT)',
+  'CREATE TABLE IF NOT EXISTS msg (id TEXT PRIMARY KEY, fone TEXT, ts INTEGER, dir TEXT, tipo TEXT, texto TEXT, midia TEXT, nome TEXT, st TEXT, quem TEXT)',
+  'CREATE INDEX IF NOT EXISTS msg_fone ON msg (fone, ts)',
+];
+let pronto = false, chaves = { ate: 0, l: [] };
+const banco = async env => { if (!pronto) { await env.DB.batch(TABELAS.map(t => env.DB.prepare(t))); pronto = true; } return env.DB; };
+const b64 = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const js = (o, st = 200) => new Response(JSON.stringify(o), { status: st, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'access-control-allow-origin': ORIGEM, 'access-control-allow-headers': 'authorization,content-type', 'access-control-allow-methods': 'GET,POST,OPTIONS', vary: 'origin' } });
+
+/** Só entra quem fez login no CRM com e-mail liberado. */
+async function quem(req, env) {
+  try {
+    const t = (req.headers.get('authorization') || '').replace(/^Bearer /, ''), [h, p, s] = t.split('.'), dec = x => JSON.parse(new TextDecoder().decode(b64(x))), H = dec(h), P = dec(p), ag = Date.now() / 1000;
+    if (H.alg !== 'RS256' || P.aud !== PROJETO || P.iss !== 'https://securetoken.google.com/' + PROJETO || !(P.exp > ag) || !(P.iat <= ag + 60) || !P.sub || P.email_verified !== true) return null;
+    if (!String(env.EMAILS || '').toLowerCase().split(',').map(x => x.trim()).filter(Boolean).includes(String(P.email).toLowerCase())) return null;
+    if (Date.now() > chaves.ate || !chaves.l.some(k => k.kid === H.kid)) chaves = { ate: Date.now() + 36e5, l: (await (await fetch('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')).json()).keys };
+    const k = chaves.l.find(k => k.kid === H.kid); if (!k) return null;
+    const c = await crypto.subtle.importKey('jwk', { kty: k.kty, n: k.n, e: k.e }, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']);
+    return await crypto.subtle.verify('RSASSA-PKCS1-v1_5', c, b64(s), new TextEncoder().encode(h + '.' + p)) ? P.email : null;
+  } catch { return null; }
+}
+/** Confere se o aviso veio mesmo da Meta. */
+async function daMeta(corpo, sig, env) {
+  if (!env.APP_SECRET || !/^sha256=[0-9a-f]{64}$/.test(sig || '')) return false;
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.APP_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+  return crypto.subtle.verify('HMAC', k, Uint8Array.from(sig.slice(7).match(/../g), x => parseInt(x, 16)), corpo);
+}
+const MIDIA = { image: 'Imagem', audio: 'Áudio', video: 'Vídeo', document: 'Documento', sticker: 'Figurinha' };
+function conteudo(m) {
+  const x = m[m.type] || {};
+  if (m.type === 'text') return { texto: x.body || '' };
+  if (MIDIA[m.type]) return { texto: x.caption || '', midia: x.id, nome: x.filename || MIDIA[m.type] };
+  if (m.type === 'button') return { texto: x.text || '' };
+  if (m.type === 'interactive') return { texto: (x.button_reply || x.list_reply || {}).title || '' };
+  if (m.type === 'location') return { texto: `Localização: https://maps.google.com/?q=${+x.latitude},${+x.longitude}` };
+  if (m.type === 'reaction') return { texto: 'Reagiu com ' + (x.emoji || '') };
+  return { texto: 'Mensagem de um tipo que esta tela não mostra.' };
+}
+async function recebe(j, env) {
+  const db = await banco(env), q = [];
+  for (const e of j.entry || []) for (const c of e.changes || []) {
+    const v = c.value || {}; if (c.field !== 'messages' || (v.metadata || {}).phone_number_id !== env.PHONE_ID) continue;
+    for (const m of v.messages || []) {
+      const o = conteudo(m), ts = +m.timestamp * 1000, nome = ((v.contacts || []).find(x => x.wa_id === m.from) || {}).profile?.name || '', an = m.referral ? JSON.stringify({ titulo: m.referral.headline || '', id: m.referral.source_id || '' }) : null, r = o.texto || o.nome || '';
+      // a contagem só sobe quando a mensagem é nova: a Meta pode repetir o mesmo aviso
+      q.push(db.prepare('INSERT INTO conv (fone,nome,texto,ts,entrada,novas,anuncio) SELECT ?1,?2,?3,?4,?4,1,?5 WHERE NOT EXISTS (SELECT 1 FROM msg WHERE id=?6) ON CONFLICT(fone) DO UPDATE SET nome=CASE WHEN excluded.nome<>\'\' THEN excluded.nome ELSE nome END, texto=CASE WHEN excluded.ts>=ts THEN excluded.texto ELSE texto END, ts=MAX(ts,excluded.ts), entrada=MAX(entrada,excluded.ts), novas=novas+1, anuncio=COALESCE(anuncio,excluded.anuncio)').bind(m.from, nome, r.slice(0, 200), ts, an, m.id),
+        db.prepare('INSERT OR IGNORE INTO msg (id,fone,ts,dir,tipo,texto,midia,nome) VALUES (?,?,?,?,?,?,?,?)').bind(m.id, m.from, ts, 'e', m.type, o.texto, o.midia || null, o.nome || null));
+    }
+    for (const s of v.statuses || []) q.push(db.prepare("UPDATE msg SET st=?1 WHERE id=?2 AND (st IS NULL OR st<>'read')").bind(s.status, s.id));
+  }
+  if (q.length) await db.batch(q);
+}
+async function api(req, env, url, email) {
+  const db = await banco(env), rota = url.pathname.slice(5);
+  if (req.method === 'GET') {
+    if (rota === 'conversas') return js((await db.prepare('SELECT * FROM conv ORDER BY ts DESC LIMIT 300').all()).results);
+    if (rota === 'mensagens') return js((await db.prepare('SELECT * FROM (SELECT * FROM msg WHERE fone=? ORDER BY ts DESC LIMIT 200) ORDER BY ts').bind(url.searchParams.get('fone') || '').all()).results);
+    if (rota === 'midia') {
+      const m = await db.prepare('SELECT midia FROM msg WHERE id=?').bind(url.searchParams.get('id') || '').first(); if (!m?.midia) return js({ erro: 'Arquivo não encontrado.' }, 404);
+      const a = { authorization: 'Bearer ' + env.WA_TOKEN }, i = await (await fetch(GRAPH + m.midia, { headers: a })).json(); if (!i.url) return js({ erro: 'O WhatsApp não guarda mais este arquivo.' }, 404);
+      const f = await fetch(i.url, { headers: { ...a, 'user-agent': 'crm' } }), r = new Response(f.body, js({}, f.status)); r.headers.set('content-type', i.mime_type || 'application/octet-stream'); return r;
+    }
+  }
+  if (req.method === 'POST') {
+    const o = await req.json().catch(() => ({})), fone = String(o.fone || ''), c = await db.prepare('SELECT * FROM conv WHERE fone=?').bind(fone).first();
+    if (!c) return js({ erro: 'Conversa não encontrada.' }, 404);
+    if (rota === 'lida') { await db.prepare('UPDATE conv SET novas=0 WHERE fone=?').bind(fone).run(); return js({ ok: 1 }); }
+    if (rota === 'apagar') { await db.batch([db.prepare('DELETE FROM msg WHERE fone=?').bind(fone), db.prepare('DELETE FROM conv WHERE fone=?').bind(fone)]); return js({ ok: 1 }); }
+    if (rota === 'enviar') {
+      const texto = String(o.texto || '').trim(); if (!texto || texto.length > 4096) return js({ erro: 'Escreva uma mensagem de até 4.096 caracteres.' }, 400);
+      if (Date.now() - c.entrada > 864e5) return js({ erro: 'Passaram 24 horas da última mensagem da pessoa. O WhatsApp só libera resposta quando ela escrever de novo.' }, 409);
+      const r = await fetch(GRAPH + env.PHONE_ID + '/messages', { method: 'POST', headers: { authorization: 'Bearer ' + env.WA_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', to: fone, type: 'text', text: { body: texto } }) }), j = await r.json().catch(() => ({})), id = j.messages?.[0]?.id;
+      if (!id) { console.error('envio', r.status, j.error?.code, j.error?.message); return js({ erro: 'O WhatsApp não aceitou o envio (código ' + (j.error?.code || r.status) + ').' }, 502); }
+      const ts = Date.now(); await db.batch([db.prepare('INSERT OR IGNORE INTO msg (id,fone,ts,dir,tipo,texto,st,quem) VALUES (?,?,?,?,?,?,?,?)').bind(id, fone, ts, 's', 'text', texto, 'accepted', email), db.prepare('UPDATE conv SET texto=?, ts=?, novas=0 WHERE fone=?').bind('Você: ' + texto.slice(0, 190), ts, fone)]); return js({ ok: 1, id });
+    }
+  }
+  return js({ erro: 'Caminho não existe.' }, 404);
+}
+const POLITICA = `<!doctype html><html lang="pt-BR"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><meta name="robots" content="noindex"><title>Política de privacidade</title><body style="font:17px/1.6 Georgia,serif;max-width:680px;margin:40px auto;padding:0 20px;color:#14223a"><h1>Política de privacidade do atendimento por WhatsApp</h1><p><b>Kélita Cavalcante Advocacia</b>, Dra. Kélita da Costa Cavalcante, OAB/SP 518.890.</p><h2>O que guardamos</h2><p>Número de WhatsApp, nome do perfil, mensagens e arquivos que você nos envia. Se você chegou por um anúncio, guardamos também qual foi.</p><h2>Para que usamos</h2><p>Só para responder ao seu contato, agendar atendimento e prestar serviços jurídicos. Não vendemos dados nem usamos as conversas para publicidade.</p><h2>Quem tem acesso</h2><p>A equipe autorizada do escritório, com login. As mensagens passam pelo WhatsApp (Meta), e o sistema fica hospedado na Cloudflare e no Google.</p><h2>Seus direitos</h2><p>Você pode pedir acesso, correção ou exclusão dos seus dados (Lei 13.709/2018) escrevendo para o WhatsApp (11) 93621-5477. Podemos manter o que a lei exigir para o exercício de direitos em processo.</p></body></html>`;
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url), p = url.pathname;
+    try {
+      if (p === '/privacidade') return new Response(POLITICA, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+      if (p === '/webhook' && req.method === 'GET') return env.VERIFY_TOKEN && url.searchParams.get('hub.verify_token') === env.VERIFY_TOKEN ? new Response(url.searchParams.get('hub.challenge') || '') : new Response('', { status: 403 });
+      if (p === '/webhook' && req.method === 'POST') {
+        const corpo = await req.arrayBuffer(); if (!await daMeta(corpo, req.headers.get('x-hub-signature-256'), env)) return new Response('', { status: 401 });
+        await recebe(JSON.parse(new TextDecoder().decode(corpo)), env); return new Response('ok');
+      }
+      if (p.startsWith('/api/')) {
+        if (req.method === 'OPTIONS') return js({});
+        const email = await quem(req, env); return email ? await api(req, env, url, email) : js({ erro: 'Sem acesso.' }, 401);
+      }
+      return new Response('', { status: 404 });
+    } catch (e) { console.error(e.message); return p.startsWith('/api/') ? js({ erro: 'O servidor falhou. Tente de novo.' }, 500) : new Response('', { status: 500 }); }
+  },
+};
