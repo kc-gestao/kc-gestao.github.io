@@ -2,8 +2,8 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes, lerProcesso } from './djen.js?v=5';
-import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=5';
+import { lerPublicacoes, lerProcesso } from './djen.js?v=6';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=6';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -186,7 +186,7 @@ async function fichaPrevia(n) {
   abre(topo + `<div id="pv" data-n="${n}" role="status">${vz('Buscando os últimos andamentos...')}</div>` + pe);
   let h; try {
     const p = await previa(n);
-    h = p.l.length ? p.l.map(m => `<div class="h"><small>${br(m.data)}</small><br><strong>${E(m.ato)}</strong>${m.texto ? `<p style="margin-top:6px">${E(m.texto)}</p>` : ''}</div>`).join('') + `<p style="margin-top:14px"><small>${p.sigilo ? 'Processo sigiloso: só o andamento aparece.' : `Mostrando ${p.l.length} de ${pl(p.total, 'publicação', 'publicações')}. Nomes e dados pessoais ficam ocultos até o cadastro.`}</small></p>` : vz('O DJEN não trouxe publicações deste processo.');
+    h = p.l.length ? p.l.map(m => `<div class="h"><small>${br(m.data)}</small><br><strong>${E(m.ato)}</strong>${m.texto ? `<p style="margin-top:6px">${E(m.texto)}</p>` : ''}</div>`).join('') + `<p style="margin-top:14px"><small>${p.sigilo ? 'Processo sigiloso: só o andamento aparece.' : `Mostrando ${p.l.length} de ${pl(p.total, 'publicação', 'publicações')}. As partes e os advogados ficam ocultos até o cadastro; outros nomes citados no texto podem aparecer.`}</small></p>` : vz('O DJEN não trouxe publicações deste processo.');
   } catch (e) { h = vz('Não consegui buscar: ' + E(e.message) + '.'); }
   const e = $('#pv'); if (e && e.dataset.n === n) e.innerHTML = h;
 }
