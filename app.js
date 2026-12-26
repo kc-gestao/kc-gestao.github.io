@@ -2,9 +2,9 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes, lerProcesso } from './djen.js?v=11';
-import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=11';
-import { ligaZap, papelZap, atendeZap, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone, anexaZap, tiraAnexo, trocaEmo, semCita, corrigeZap, poeEmo } from './zap.js?v=11';
+import { lerPublicacoes, lerProcesso } from './djen.js?v=12';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=12';
+import { ligaZap, papelZap, atendeZap, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone, anexaZap, tiraAnexo, trocaEmo, semCita, corrigeZap, poeEmo } from './zap.js?v=12';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -36,7 +36,7 @@ const VISTAS = { inicio: 'Início', leads: 'Leads', whatsapp: 'WhatsApp', proces
 
 /* ---------- estado ---------- */
 const vazio = () => ({ leads: [], proc: [], mov: [], cfg: {}, pronto: new Set() });
-let papel = ''; const pronta = () => S.pronto.size === 4 || papel === 'comum';
+let papel = ''; const DELA = ['whatsapp', 'processos', 'radar'], comum = () => papel === 'comum', pronta = () => S.pronto.size === 4 || (comum() && S.pronto.has('proc') && S.pronto.has('mov'));
 let S = vazio(), U = { f: {}, fl: '', fm: 'nao', lim: 60, sync: '' }, v = 'inicio', user = null, soltar = [], buscando = false;
 
 const ref = (c, id) => doc(db, c, String(id));
@@ -56,15 +56,17 @@ onAuthStateChanged(auth, async u => {
   soltar.forEach(f => f()); soltar = []; S = vazio(); RD.salvas = []; RD.linhas = null; RD.id = ''; RD.parar = true; saiZap(); for (const x in FZ) delete FZ[x]; user = u; papel = ''; $('#car').hidden = true;
   if (!u) { $('#d').close(); return des(); }
   $('#car').hidden = false;
-  // acesso comum: só WhatsApp, sem abrir o banco do escritório (que a regra do Firestore também recusa)
+  // acesso comum: WhatsApp, Processos e Radar, só leitura no banco (a regra do Firestore recusa o resto)
   const pp = await Promise.race([papelZap().catch(() => ''), new Promise(r => setTimeout(r, 6000, ''))]); if (user !== u) return;
-  if (pp === 'comum') { papel = pp; v = 'whatsapp'; $('#car').hidden = true; des(); return rodaZap(naZap); }
+  if (pp === 'comum') { papel = pp; if (!DELA.includes(v)) v = 'whatsapp'; }
+  document.body.classList.toggle('comum', comum());
   const ouve = (col, campo) => onSnapshot(collection(db, col), q => {
     S[campo] = q.docs.map(d => ({ ...d.data(), id: d.id })); chegou(campo);
   }, negado);
-  soltar = [ouve('leads', 'leads'), ouve('processos', 'proc'), ouve('movimentacoes', 'mov'),
-    onSnapshot(collection(db, 'radar'), q => { RD.salvas = q.docs.map(d => ({ ...d.data(), id: d.id })); if (v === 'radar' && !RD.lendo) { des(); entraRadar(); } }, negado),
-    onSnapshot(ref('config', 'geral'), d => { S.cfg = d.data() || {}; chegou('cfg'); }, negado)];
+  soltar = [ouve('processos', 'proc'), ouve('movimentacoes', 'mov'),
+    onSnapshot(collection(db, 'radar'), q => { RD.salvas = q.docs.map(d => ({ ...d.data(), id: d.id })); if (v === 'radar' && !RD.lendo) { des(); entraRadar(); } }, negado)];
+  if (!comum()) soltar.push(ouve('leads', 'leads'),
+    onSnapshot(ref('config', 'geral'), d => { S.cfg = d.data() || {}; chegou('cfg'); }, negado));
 });
 function negado(e) {
   if (!user) return;
@@ -72,10 +74,10 @@ function negado(e) {
   else { console.error(e); aviso('Perdi a conexão com o banco. Recarregue a página.'); }
 }
 function chegou(k) {
-  const antes = S.pronto.size; S.pronto.add(k);
-  if (S.pronto.size < 4) return;
+  const antes = pronta(); S.pronto.add(k);
+  if (!pronta()) return;
   $('#car').hidden = true; des();
-  if (antes < 4) { rodaZap(naZap); const u = S.cfg.ultimaBusca; if (!u || Date.now() - new Date(u) > 3 * 36e5) buscar(false); }
+  if (!antes) { rodaZap(naZap); if (v === 'radar') entraRadar(); if (comum()) return; const u = S.cfg.ultimaBusca; if (!u || Date.now() - new Date(u) > 3 * 36e5) buscar(false); }
 }
 
 /* ---------- busca no Comunica PJe ---------- */
@@ -266,11 +268,11 @@ const T = {
 };
 function nav() {
   const b = { leads: S.leads.filter(l => l.etapa === 'Novo').length, movimentacoes: naoLidas().length, whatsapp: novasZap() };
-  $('#nav').innerHTML = `<div class="l">Kélita Cavalcante Advocacia</div>` + Object.entries(VISTAS).filter(([k]) => papel !== 'comum' || k === 'whatsapp').map(([k, t]) => `<a href="#${k}"${k === v ? ' aria-current="page"' : ''}>${k === 'movimentacoes' && innerWidth <= 860 ? 'Moviment.' : t}${b[k] ? `<b>${b[k]}</b>` : ''}</a>`).join('') + `<div class="q">${E(user.displayName || user.email)}<br><button data-a="sair">Sair</button></div>`;
+  $('#nav').innerHTML = `<div class="l">Kélita Cavalcante Advocacia</div>` + Object.entries(VISTAS).filter(([k]) => !comum() || DELA.includes(k)).map(([k, t]) => `<a href="#${k}"${k === v ? ' aria-current="page"' : ''}>${k === 'movimentacoes' && innerWidth <= 860 ? 'Moviment.' : t}${b[k] ? `<b>${b[k]}</b>` : ''}</a>`).join('') + `<div class="q">${E(user.displayName || user.email)}<br><button data-a="sair">Sair</button></div>`;
   const nv = $('#nav'), at = nv.querySelector('[aria-current]'); if (at) nv.scrollLeft = at.offsetLeft - 120;
 }
 const naZap = () => v === 'whatsapp', so = f => String(f || '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '').replace(/^(\d\d)9(\d{8})$/, '$1$2');
-ligaZap({ token: () => { if (!user) throw new Error('entre de novo'); return user.getIdToken(); }, temLead: f => S.leads.some(l => so(l.fone) && so(l.fone) === so(f)), mudou: () => user && pronta() && nav(), ficha: fichaZ, comum: () => papel === 'comum', eu: () => user?.email || '' });
+ligaZap({ token: () => { if (!user) throw new Error('entre de novo'); return user.getIdToken(); }, temLead: f => S.leads.some(l => so(l.fone) && so(l.fone) === so(f)), mudou: () => user && pronta() && nav(), ficha: fichaZ, comum, eu: () => user?.email || '' });
 const leadDe = f => S.leads.find(l => so(l.fone) && so(l.fone) === so(f)), FZ = {};
 function fichaZ(c) {
   const l = leadDe(c.fone), p = { nome: c.nome || '', cidade: '', area: 'Outra', etapa: 'Novo', resumo: '', prox: '', lgpd: 'Pendente', origem: c.anuncio ? 'Anúncio Meta' : 'WhatsApp direto', nota: '', ...(l || {}), ...(FZ[c.fone] || {}) }, h = ((l || {}).hist || []).slice(-4).reverse();
@@ -290,11 +292,11 @@ function des() {
   const zr = $('#zm')?.scrollTop, zf = $('.wf')?.scrollTop; nav(); $('#v').innerHTML = T[v](); if (zr != null && $('#zm')) $('#zm').scrollTop = zr; if (zf && $('.wf')) $('.wf').scrollTop = zf; if ($('.fun')) $('.fun').scrollLeft = fx;
   if (id && $('#' + CSS.escape(id))) { const e = $('#' + CSS.escape(id)); e.focus(); if (ps != null) e.setSelectionRange(ps, ps); }
 }
-function rota() { const h = location.hash.slice(1); v = papel === 'comum' ? 'whatsapp' : VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); entraRadar(); if (naZap()) rodaZap(naZap); }
+function rota() { const h = location.hash.slice(1); v = comum() ? (DELA.includes(h) ? h : 'whatsapp') : VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); entraRadar(); if (naZap()) rodaZap(naZap); }
 let tm; function aviso(t) { const a = $('#av'); a.textContent = t; a.hidden = false; clearTimeout(tm); tm = setTimeout(() => a.hidden = true, 3200); }
 
 /* ---------- fichas ---------- */
-const D = $('#d'), abre = h => { D.innerHTML = h; if (!D.open) D.showModal(); D.scrollTop = 0; };
+const D = $('#d'), abre = h => { D.innerHTML = h; if (comum()) D.querySelectorAll('input,select,textarea').forEach(e => { e.disabled = true; }); if (!D.open) D.showModal(); D.scrollTop = 0; };
 const cab = (t, s) => `<div class="fh"><div><h2>${E(t)}</h2><small>${E(s)}</small></div><button type="button" class="b g" data-a="fecha">Fechar</button></div>`;
 function fichaL(id) {
   const n = !id, l = n ? { nome: '', fone: '', cidade: '', area: 'Previdenciário', origem: 'WhatsApp direto', etapa: 'Novo', resumo: '', prox: '', lgpd: 'Pendente', hist: [] } : S.leads.find(x => x.id === id); if (!l) return;
@@ -322,7 +324,7 @@ function copia() {
 /* ---------- eventos ---------- */
 document.addEventListener('click', ev => {
   if (ev.target === D) return D.close(); const b = ev.target.closest('[data-a]'); if (!b) return;
-  const a = b.dataset.a, i = a.indexOf(':'), k = i < 0 ? a : a.slice(0, i), x = a.slice(i + 1);
+  const a = b.dataset.a, i = a.indexOf(':'), k = i < 0 ? a : a.slice(0, i), x = a.slice(i + 1); if (comum() && !/^(z(?!lead|apaga)\w*|p|fecha|sair|rabre|rver|rmais|mais)$/.test(k)) return;
   if (k === 'l') fichaL(x); if (k === 'p') fichaP(x); if (k === 'novo') fichaL(); if (k === 'novop') fichaP(); if (k === 'fecha') D.close(); if (k === 'sair') signOut(auth); if (k === 'copia') copia();
   if (k === 'buscar') buscar(true); if (k === 'mais') { U.lim += 60; des(); }
   if (k === 'rabre') abrirRadar(x); if (k === 'ratual') lerRadar(true); if (k === 'rreler') { const m = RD.salvas.find(s => s.id === RD.id); if (m && RD.linhas) { RD.trib = m.trib; RD.com = m.comarca; RD.varas = m.varas.map(({ id, nome }) => ({ id, nome })); RD.sel = new Set(RD.varas.map(z => z.id)); lerRadar(false); } } if (k === 'rler') lerRadar(false); if (k === 'rmais') { RD.lim += 60; des(); } if (k === 'rcad') fichaCad(x); if (k === 'rver') fichaPrevia(x);
@@ -338,7 +340,7 @@ document.addEventListener('click', ev => {
   if (k === 'apagal') { if (b.dataset.ok) { D.close(); grava(deleteDoc(ref('leads', x)), 'Lead excluído'); } else { b.dataset.ok = 1; b.textContent = 'Confirmar: excluir de vez'; } }
 });
 document.addEventListener('submit', async ev => {
-  ev.preventDefault(); const f = ev.target, s = f.dataset.s, i = s.indexOf(':'), k = s.slice(0, i); let id = s.slice(i + 1);
+  ev.preventDefault(); const f = ev.target, s = f.dataset.s, i = s.indexOf(':'), k = s.slice(0, i); if (comum() && k !== 'z') return; let id = s.slice(i + 1);
   const o = Object.fromEntries([...new FormData(f)].map(([a, b]) => [a, String(b).trim()]));
   if (k === 'zl') {
     const l = leadDe(id), nota = o.nota, hist = l ? [...(l.hist || [])] : [{ d: iso(), t: 'Criado pela conversa do WhatsApp.' }]; delete o.nota;
