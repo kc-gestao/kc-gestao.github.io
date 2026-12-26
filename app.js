@@ -2,8 +2,8 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes, lerProcesso } from './djen.js?v=3';
-import { chaveRadar, listaTribunais, listaVaras, lerVara, FASES } from './radar.js?v=3';
+import { lerPublicacoes, lerProcesso } from './djen.js?v=4';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, FASES } from './radar.js?v=4';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -58,7 +58,7 @@ onAuthStateChanged(auth, u => {
     S[campo] = q.docs.map(d => ({ ...d.data(), id: d.id })); chegou(campo);
   }, negado);
   soltar = [ouve('leads', 'leads'), ouve('processos', 'proc'), ouve('movimentacoes', 'mov'),
-    onSnapshot(collection(db, 'radar'), q => { RD.salvas = q.docs.map(d => ({ ...d.data(), id: d.id })); if (v === 'radar' && !RD.lendo) des(); }, negado),
+    onSnapshot(collection(db, 'radar'), q => { RD.salvas = q.docs.map(d => ({ ...d.data(), id: d.id })); if (v === 'radar' && !RD.lendo) { des(); entraRadar(); } }, negado),
     onSnapshot(ref('config', 'geral'), d => { S.cfg = d.data() || {}; chegou('cfg'); }, negado)];
 });
 function negado(e) {
@@ -122,6 +122,10 @@ async function puxar(pid) {
 const RD = { salvas: [], id: '', linhas: null, est: [], f: { ord: 'u' }, lim: 60, trib: 'TJAM', com: 'Humaitá', tribs: ['TJAM', 'TJSP'], varas: null, sel: new Set(), per: 90, lendo: false, parar: false, msg: '' };
 const mask = n => n.replace(/^(\d{7})(\d\d)(\d{4})(\d)(\d\d)(\d{4})$/, '$1-$2.$3.$4.$5.$6');
 const rdiz = t => { RD.msg = t; const e = $('#rs'); if (e) e.textContent = t; };
+function entraRadar() {
+  if (v !== 'radar' || !user) return;
+  if (RD.tribs.length < 3) listaTribunais().then(l => { if (l.length) { RD.tribs = l; const e = $('#rtrib'); if (e) e.innerHTML = op(l, RD.trib); } }).catch(() => {}); if (!RD.id && RD.salvas.length) abrirRadar(RD.salvas[0].id);
+}
 async function abrirRadar(id) {
   const m = RD.salvas.find(x => x.id === id); if (!m) return; RD.id = id; RD.linhas = null; RD.f = { ord: 'u' }; RD.lim = 60; des();
   try { const ps = await Promise.all(Array.from({ length: m.partes }, (_, k) => getDoc(ref('radardados', id + '_' + k)))); if (RD.id !== id) return; RD.linhas = ps.flatMap(p => JSON.parse((p.data() || { j: '[]' }).j)); }
@@ -258,7 +262,7 @@ function des() {
   nav(); $('#v').innerHTML = T[v](); if ($('.fun')) $('.fun').scrollLeft = fx;
   if (id && $('#' + CSS.escape(id))) { const e = $('#' + CSS.escape(id)); e.focus(); if (ps != null) e.setSelectionRange(ps, ps); }
 }
-function rota() { const h = location.hash.slice(1); v = VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); if (v === 'radar' && user) { if (RD.tribs.length < 3) listaTribunais().then(l => { if (l.length) { RD.tribs = l; const e = $('#rtrib'); if (e) e.innerHTML = op(l, RD.trib); } }).catch(() => {}); if (!RD.id && RD.salvas.length) abrirRadar(RD.salvas[0].id); } }
+function rota() { const h = location.hash.slice(1); v = VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); entraRadar(); }
 let tm; function aviso(t) { const a = $('#av'); a.textContent = t; a.hidden = false; clearTimeout(tm); tm = setTimeout(() => a.hidden = true, 3200); }
 
 /* ---------- fichas ---------- */
