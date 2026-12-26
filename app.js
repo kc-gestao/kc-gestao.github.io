@@ -2,9 +2,9 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes, lerProcesso } from './djen.js?v=9';
-import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=9';
-import { ligaZap, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone } from './zap.js?v=9';
+import { lerPublicacoes, lerProcesso } from './djen.js?v=10';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=10';
+import { ligaZap, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone, anexaZap, tiraAnexo, trocaEmo, semCita, corrigeZap, poeEmo } from './zap.js?v=10';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -52,7 +52,7 @@ $('#entrar').onclick = async () => {
   }
 };
 onAuthStateChanged(auth, u => {
-  soltar.forEach(f => f()); soltar = []; S = vazio(); RD.salvas = []; RD.linhas = null; RD.id = ''; RD.parar = true; saiZap(); user = u; $('#car').hidden = true;
+  soltar.forEach(f => f()); soltar = []; S = vazio(); RD.salvas = []; RD.linhas = null; RD.id = ''; RD.parar = true; saiZap(); for (const x in FZ) delete FZ[x]; user = u; $('#car').hidden = true;
   if (!u) { $('#d').close(); return des(); }
   $('#car').hidden = false;
   const ouve = (col, campo) => onSnapshot(collection(db, col), q => {
@@ -266,11 +266,24 @@ function nav() {
   const nv = $('#nav'), at = nv.querySelector('[aria-current]'); if (at) nv.scrollLeft = at.offsetLeft - 120;
 }
 const naZap = () => v === 'whatsapp', so = f => String(f || '').replace(/\D/g, '').replace(/^55(?=\d{10,11}$)/, '').replace(/^(\d\d)9(\d{8})$/, '$1$2');
-ligaZap({ token: () => { if (!user) throw new Error('entre de novo'); return user.getIdToken(); }, temLead: f => S.leads.some(l => so(l.fone) && so(l.fone) === so(f)), mudou: () => user && S.pronto.size === 4 && nav() });
+ligaZap({ token: () => { if (!user) throw new Error('entre de novo'); return user.getIdToken(); }, temLead: f => S.leads.some(l => so(l.fone) && so(l.fone) === so(f)), mudou: () => user && S.pronto.size === 4 && nav(), ficha: fichaZ });
+const leadDe = f => S.leads.find(l => so(l.fone) && so(l.fone) === so(f)), FZ = {};
+function fichaZ(c) {
+  const l = leadDe(c.fone), p = { nome: c.nome || '', cidade: '', area: 'Outra', etapa: 'Novo', resumo: '', prox: '', lgpd: 'Pendente', origem: c.anuncio ? 'Anúncio Meta' : 'WhatsApp direto', nota: '', ...(l || {}), ...(FZ[c.fone] || {}) }, h = ((l || {}).hist || []).slice(-4).reverse();
+  return `<h2>Informações do lead</h2><p><small>${l ? 'Entrou em ' + br(l.data) + '. O que você salvar aqui aparece na aba Leads.' : 'Ainda não é lead. Preencha e salve para cadastrar.'}</small></p><form data-s="zl:${E(c.fone)}">
+  <label>Nome<input name="nome" required value="${E(p.nome)}"></label><label>Cidade<input name="cidade" value="${E(p.cidade)}"></label><label>Área<select name="area">${op(AREAS, p.area)}</select></label><label>Etapa<select name="etapa">${op([...ETAPAS, ...FIM], p.etapa)}</select></label><label>Origem<select name="origem">${op(ORIG, p.origem)}</select></label>
+  <label>Resumo do caso<textarea name="resumo">${E(p.resumo)}</textarea></label><label>Próxima ação<input name="prox" value="${E(p.prox)}"></label><label>Consentimento LGPD<select name="lgpd">${op(['Sim', 'Não', 'Pendente'], p.lgpd)}</select></label><label>Nova anotação<textarea name="nota" placeholder="O que foi conversado">${E(p.nota)}</textarea></label>
+  <button class="b" type="submit">${l ? 'Salvar' : 'Cadastrar lead'}</button></form>${h.length ? `<h3>Histórico</h3>${h.map(x => `<div class="h"><small>${br(x.d)}</small><br>${E(x.t)}</div>`).join('')}` : ''}`;
+}
+const foco = () => { des(); const t = $('#zt'); if (t) { t.focus(); t.setSelectionRange(t.value.length, t.value.length); } };
+const anexa = a => anexaZap(a).then(foco).catch(e => aviso(e.message));
+document.addEventListener('keydown', ev => { if (ev.target.id === 'zt' && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (!ev.repeat) ev.target.form.requestSubmit(); } });
+document.addEventListener('paste', ev => { const a = ev.target.id === 'zt' && ev.clipboardData.files[0]; if (a) { ev.preventDefault(); anexa(a); } });
+document.addEventListener('change', ev => { if (ev.target.id === 'zarq' && ev.target.files[0]) anexa(ev.target.files[0]); });
 function des() {
   const on = !!user && S.pronto.size === 4; $('#login').hidden = !!user; $('#app').hidden = !on; if (!on) return;
-  const a = document.activeElement, id = a && a.id, ps = id && a.type === 'search' ? a.selectionStart : null, fx = $('.fun')?.scrollLeft || 0;
-  const zr = $('#zm')?.scrollTop; nav(); $('#v').innerHTML = T[v](); if (zr != null && $('#zm')) $('#zm').scrollTop = zr; if ($('.fun')) $('.fun').scrollLeft = fx;
+  const a = document.activeElement, id = a && a.id, ps = id && (a.type === 'search' || id === 'zt') ? a.selectionStart : null, fx = $('.fun')?.scrollLeft || 0;
+  const zr = $('#zm')?.scrollTop, zf = $('.wf')?.scrollTop; nav(); $('#v').innerHTML = T[v](); if (zr != null && $('#zm')) $('#zm').scrollTop = zr; if (zf && $('.wf')) $('.wf').scrollTop = zf; if ($('.fun')) $('.fun').scrollLeft = fx;
   if (id && $('#' + CSS.escape(id))) { const e = $('#' + CSS.escape(id)); e.focus(); if (ps != null) e.setSelectionRange(ps, ps); }
 }
 function rota() { const h = location.hash.slice(1); v = VISTAS[h] ? h : 'inicio'; U.lim = 60; des(); scrollTo(0, 0); entraRadar(); if (naZap()) rodaZap(naZap); }
@@ -313,8 +326,9 @@ document.addEventListener('click', ev => {
   if (k === 'rtodas') { RD.sel = new Set(RD.sel.size === RD.varas.length ? [] : RD.varas.map(v => v.id)); des(); }
   if (k === 'rvaras') { b.disabled = true; rdiz('Buscando as varas...'); listaVaras(RD.trib, RD.com).then(l => { RD.varas = l; RD.sel = new Set(l.map(v => v.id)); rdiz(''); des(); }).catch(e => { rdiz('Não consegui listar: ' + e.message + '.'); des(); }); }
   if (k === 'zabre') { des(); abreZap(x, naZap).then(() => { des(); desceZap(); }); }
-  if (k === 'zmidia') midiaZap(x).catch(e => aviso(e.message));
-  if (k === 'zlead') { const c = atual(); if (c) grava(setDoc(ref('leads', novoId()), { nome: c.nome || fone(x), fone: fone(x), cidade: '', area: 'Outra', origem: c.anuncio ? 'Anúncio Meta' : 'WhatsApp direto', etapa: 'Novo', resumo: '', prox: 'Responder no WhatsApp', lgpd: 'Pendente', data: iso(), hist: [{ d: iso(), t: 'Criado pela conversa do WhatsApp.' }] }), 'Lead criado').then(des); }
+  if (k === 'zmidia' || k === 'zbaixa') { b.disabled = true; midiaZap(x, k === 'zbaixa').catch(e => aviso(e.message)).finally(() => { b.disabled = false; }); }
+  if (k === 'zanexa') $('#zarq').click(); if (k === 'zpoe') poeEmo(x);
+  if (k === 'zemo') { trocaEmo(); foco(); } if (k === 'zsemarq') { tiraAnexo(); foco(); } if (k === 'zsemcita') { semCita(); foco(); } if (k === 'zcorrige') { corrigeZap(x); foco(); }
   if (k === 'zapaga') { if (b.dataset.ok) apagaZap(x, naZap).then(() => { des(); aviso('Conversa apagada'); }).catch(e => aviso(e.message)); else { b.dataset.ok = 1; b.textContent = 'Confirmar: apagar de vez'; } }
   if (k === 'lida') { const m = S.mov.find(m => m.id === x); if (m) grava(updateDoc(ref('movimentacoes', x), { lida: !m.lida })); }
   if (k === 'apagal') { if (b.dataset.ok) { D.close(); grava(deleteDoc(ref('leads', x)), 'Lead excluído'); } else { b.dataset.ok = 1; b.textContent = 'Confirmar: excluir de vez'; } }
@@ -322,7 +336,12 @@ document.addEventListener('click', ev => {
 document.addEventListener('submit', async ev => {
   ev.preventDefault(); const f = ev.target, s = f.dataset.s, i = s.indexOf(':'), k = s.slice(0, i); let id = s.slice(i + 1);
   const o = Object.fromEntries([...new FormData(f)].map(([a, b]) => [a, String(b).trim()]));
-  if (k === 'z') { const bt = f.querySelector('button'); bt.disabled = true; return enviaZap(id, o.texto, naZap).then(() => { des(); desceZap(); }).catch(e => { bt.disabled = false; aviso(e.message); }); }
+  if (k === 'zl') {
+    const l = leadDe(id), nota = o.nota, hist = l ? [...(l.hist || [])] : [{ d: iso(), t: 'Criado pela conversa do WhatsApp.' }]; delete o.nota;
+    if (l && l.etapa !== o.etapa) hist.push({ d: iso(), t: 'Etapa mudou para ' + o.etapa + '.' }); if (nota) hist.push({ d: iso(), t: nota }); if (!l) Object.assign(o, { fone: fone(id), data: iso() });
+    return setDoc(ref('leads', l ? l.id : novoId()), { ...o, hist }, { merge: true }).then(() => { delete FZ[id]; des(); aviso(l ? 'Salvo' : 'Lead cadastrado'); }).catch(falha);
+  }
+  if (k === 'z') { const bt = f.querySelector('[type=submit]'); if (bt.disabled) return; bt.disabled = true; bt.textContent = 'Enviando'; return enviaZap(id, o.texto, naZap).then(() => { if (naZap()) { foco(); desceZap(); } }).catch(e => { if (naZap()) foco(); aviso(e.message); }); }
   if (k === 'l') {
     const nota = o.nota; delete o.nota; const l = S.leads.find(x => x.id === id), hist = l ? [...(l.hist || [])] : [{ d: iso(), t: 'Cadastrado à mão.' }];
     if (l && l.etapa !== o.etapa) hist.push({ d: iso(), t: 'Etapa mudou para ' + o.etapa + '.' }); if (nota) hist.push({ d: iso(), t: nota });
@@ -340,7 +359,7 @@ document.addEventListener('submit', async ev => {
   grava(setDoc(ref('processos', id), { ...o, sigilo: false, ...(p && p.sigilo ? { naoSigilo: true, sit: 'Em andamento' } : {}) }, { merge: true }), 'Salvo');
 });
 document.addEventListener('change', ev => { const t = ev.target; if (t.dataset.v) { const id = +t.dataset.v; t.checked ? RD.sel.add(id) : RD.sel.delete(id); } else if (t.id === 'rtrib') { RD.trib = t.value; RD.varas = null; } else if (t.id === 'rper') RD.per = +t.value; else if (t.dataset.r && t.type !== 'search') { RD.f[t.dataset.r] = t.value; RD.lim = 60; des(); } });
-document.addEventListener('input', ev => { const t = ev.target; if (t.id === 'zt') return rascunho(t.value); if (t.id === 'rcom') { RD.com = t.value; return; } if (t.id === 'rfq') { RD.f.q = t.value; RD.lim = 60; return des(); } if (t.id === 'fl') { U.fl = t.value; des(); } else if (t.dataset.f) { U.f[t.dataset.f] = t.value; des(); } else if (t.id === 'fm') { U.fm = t.value; U.lim = 60; des(); } });
+document.addEventListener('input', ev => { const t = ev.target; if (t.id === 'zt') return rascunho(t.value); const zl = t.form?.dataset.s; if (zl?.startsWith('zl:')) { (FZ[zl.slice(3)] ??= {})[t.name] = t.value; return; } if (t.id === 'rcom') { RD.com = t.value; return; } if (t.id === 'rfq') { RD.f.q = t.value; RD.lim = 60; return des(); } if (t.id === 'fl') { U.fl = t.value; des(); } else if (t.dataset.f) { U.f[t.dataset.f] = t.value; des(); } else if (t.id === 'fm') { U.fm = t.value; U.lim = 60; des(); } });
 document.addEventListener('change', ev => { if (ev.target.id === 'verba') grava(setDoc(ref('config', 'geral'), { verba: Math.max(0, +ev.target.value || 0) }, { merge: true }), 'Investimento salvo'); });
 let ar; document.addEventListener('dragstart', e => { const l = e.target.closest?.('[data-l]'); if (l) { ar = l.dataset.l; e.dataTransfer.setData('text/plain', ar); } });
 document.addEventListener('dragover', e => { const c = e.target.closest?.('.col'); document.querySelectorAll('.col.on').forEach(x => x !== c && x.classList.remove('on')); if (c && ar) { e.preventDefault(); c.classList.add('on'); } });

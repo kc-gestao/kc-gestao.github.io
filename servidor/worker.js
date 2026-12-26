@@ -30,7 +30,8 @@ async function daMeta(corpo, sig, env) {
   const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(env.APP_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
   return crypto.subtle.verify('HMAC', k, Uint8Array.from(sig.slice(7).match(/../g), x => parseInt(x, 16)), corpo);
 }
-const MIDIA = { image: 'Imagem', audio: 'Áudio', video: 'Vídeo', document: 'Documento', sticker: 'Figurinha' };
+const MIDIA = { image: 'Imagem', audio: 'Áudio', video: 'Vídeo', document: 'Documento', sticker: 'Figurinha' }, LIMITE = { image: 5 * 1048576, audio: 16 * 1048576, video: 16 * 1048576, document: 25 * 1048576 };
+const tipoDe = t => /^image\/(jpeg|png)$/.test(t) ? 'image' : /^audio\/(aac|amr|mpeg|mp4|ogg)/.test(t) ? 'audio' : /^video\/(mp4|3gpp)$/.test(t) ? 'video' : /^(application\/(pdf|msword|vnd\.ms-(excel|powerpoint)|vnd\.openxmlformats-officedocument\.(wordprocessingml\.document|spreadsheetml\.sheet|presentationml\.presentation))|text\/plain)$/.test(t) ? 'document' : '';
 function conteudo(m) {
   const x = m[m.type] || {};
   if (m.type === 'text') return { texto: x.body || '' };
@@ -46,6 +47,8 @@ async function recebe(j, env) {
   for (const e of j.entry || []) for (const c of e.changes || []) {
     const v = c.value || {}; if (c.field !== 'messages' || (v.metadata || {}).phone_number_id !== env.PHONE_ID) continue;
     for (const m of v.messages || []) {
+      // a pessoa corrigiu uma mensagem dela no WhatsApp
+      if (m.type === 'edit' && m.edit?.original_message_id) { const x = conteudo(m.edit.message || {}); q.push(db.prepare('UPDATE msg SET texto=? WHERE id=? AND fone=?').bind(x.texto + ' (editada)', m.edit.original_message_id, m.from)); continue; }
       const o = conteudo(m), ts = +m.timestamp * 1000, nome = ((v.contacts || []).find(x => x.wa_id === m.from) || {}).profile?.name || '', an = m.referral ? JSON.stringify({ titulo: m.referral.headline || '', id: m.referral.source_id || '' }) : null, r = o.texto || o.nome || '';
       // a contagem só sobe quando a mensagem é nova: a Meta pode repetir o mesmo aviso
       q.push(db.prepare('INSERT INTO conv (fone,nome,texto,ts,entrada,novas,anuncio) SELECT ?1,?2,?3,?4,?4,1,?5 WHERE NOT EXISTS (SELECT 1 FROM msg WHERE id=?6) ON CONFLICT(fone) DO UPDATE SET nome=CASE WHEN excluded.nome<>\'\' THEN excluded.nome ELSE nome END, texto=CASE WHEN excluded.ts>=ts THEN excluded.texto ELSE texto END, ts=MAX(ts,excluded.ts), entrada=MAX(entrada,excluded.ts), novas=novas+1, anuncio=COALESCE(anuncio,excluded.anuncio)').bind(m.from, nome, r.slice(0, 200), ts, an, m.id),
@@ -67,16 +70,27 @@ async function api(req, env, url, email) {
     }
   }
   if (req.method === 'POST') {
-    const o = await req.json().catch(() => ({})), fone = String(o.fone || ''), c = await db.prepare('SELECT * FROM conv WHERE fone=?').bind(fone).first();
+    const o = /^multipart\//.test(req.headers.get('content-type') || '') ? Object.fromEntries(await req.formData()) : await req.json().catch(() => ({})), fone = String(o.fone || ''), c = await db.prepare('SELECT * FROM conv WHERE fone=?').bind(fone).first();
     if (!c) return js({ erro: 'Conversa não encontrada.' }, 404);
     if (rota === 'lida') { await db.prepare('UPDATE conv SET novas=0 WHERE fone=?').bind(fone).run(); return js({ ok: 1 }); }
     if (rota === 'apagar') { await db.batch([db.prepare('DELETE FROM msg WHERE fone=?').bind(fone), db.prepare('DELETE FROM conv WHERE fone=?').bind(fone)]); return js({ ok: 1 }); }
     if (rota === 'enviar') {
-      const texto = String(o.texto || '').trim(); if (!texto || texto.length > 4096) return js({ erro: 'Escreva uma mensagem de até 4.096 caracteres.' }, 400);
+      const texto = String(o.texto || '').trim(), arq = o.arquivo && typeof o.arquivo === 'object' ? o.arquivo : null; if ((!texto && !arq) || texto.length > (arq ? 1024 : 4096)) return js({ erro: arq ? 'A legenda do anexo pode ter até 1.024 caracteres.' : 'Escreva uma mensagem de até 4.096 caracteres.' }, 400);
       if (Date.now() - c.entrada > 864e5) return js({ erro: 'Passaram 24 horas da última mensagem da pessoa. O WhatsApp só libera resposta quando ela escrever de novo.' }, 409);
-      const r = await fetch(GRAPH + env.PHONE_ID + '/messages', { method: 'POST', headers: { authorization: 'Bearer ' + env.WA_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', to: fone, type: 'text', text: { body: texto } }) }), j = await r.json().catch(() => ({})), id = j.messages?.[0]?.id;
+      const corpo = { messaging_product: 'whatsapp', to: fone }; let tipo = 'text', midia = null, nome = null;
+      if (o.cita) { const m = await db.prepare('SELECT id FROM msg WHERE id=? AND fone=?').bind(String(o.cita), fone).first(); if (m) corpo.context = { message_id: m.id }; }
+      if (arq) {
+        tipo = tipoDe(arq.type); if (!tipo) return js({ erro: 'O WhatsApp não aceita esse tipo de arquivo. Use foto, PDF, Word, Excel, PowerPoint, texto, áudio ou vídeo MP4.' }, 400);
+        if (arq.size > LIMITE[tipo]) return js({ erro: `Arquivo grande demais: o limite para ${MIDIA[tipo].toLowerCase()} é ${LIMITE[tipo] / 1048576} MB.` }, 400);
+        nome = String(arq.name || 'arquivo').slice(0, 200); const f = new FormData(); f.set('messaging_product', 'whatsapp'); f.set('type', arq.type); f.set('file', arq, nome);
+        const u = await fetch(GRAPH + env.PHONE_ID + '/media', { method: 'POST', headers: { authorization: 'Bearer ' + env.WA_TOKEN }, body: f }), k = await u.json().catch(() => ({})); midia = k.id;
+        if (!midia) { console.error('anexo', u.status, k.error?.code, k.error?.message); return js({ erro: 'O WhatsApp não aceitou o anexo (código ' + (k.error?.code || u.status) + ').' }, 502); }
+        corpo[tipo] = { id: midia, ...(texto && tipo !== 'audio' ? { caption: texto } : {}), ...(tipo === 'document' ? { filename: nome } : {}) };
+      } else corpo.text = { body: texto };
+      corpo.type = tipo; const dito = tipo === 'audio' ? '' : texto;
+      const r = await fetch(GRAPH + env.PHONE_ID + '/messages', { method: 'POST', headers: { authorization: 'Bearer ' + env.WA_TOKEN, 'content-type': 'application/json' }, body: JSON.stringify(corpo) }), j = await r.json().catch(() => ({})), id = j.messages?.[0]?.id;
       if (!id) { console.error('envio', r.status, j.error?.code, j.error?.message); return js({ erro: 'O WhatsApp não aceitou o envio (código ' + (j.error?.code || r.status) + ').' }, 502); }
-      const ts = Date.now(); await db.batch([db.prepare('INSERT OR IGNORE INTO msg (id,fone,ts,dir,tipo,texto,st,quem) VALUES (?,?,?,?,?,?,?,?)').bind(id, fone, ts, 's', 'text', texto, 'accepted', email), db.prepare('UPDATE conv SET texto=?, ts=?, novas=0 WHERE fone=?').bind('Você: ' + texto.slice(0, 190), ts, fone)]); return js({ ok: 1, id });
+      const ts = Date.now(); await db.batch([db.prepare('INSERT OR IGNORE INTO msg (id,fone,ts,dir,tipo,texto,midia,nome,st,quem) VALUES (?,?,?,?,?,?,?,?,?,?)').bind(id, fone, ts, 's', tipo, dito, midia, nome, 'accepted', email), db.prepare('UPDATE conv SET texto=?, ts=?, novas=0 WHERE fone=?').bind('Você: ' + (dito || nome).slice(0, 190), ts, fone)]); return js({ ok: 1, id });
     }
   }
   return js({ erro: 'Caminho não existe.' }, 404);
