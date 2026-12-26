@@ -2,9 +2,9 @@
 import { initializeApp } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-app.js';
 import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-auth.js';
 import { getFirestore, collection, doc, onSnapshot, getDoc, setDoc, updateDoc, deleteDoc, writeBatch } from 'https://www.gstatic.com/firebasejs/13.4.0/firebase-firestore.js';
-import { lerPublicacoes, lerProcesso } from './djen.js?v=13';
-import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=13';
-import { ligaZap, papelZap, transfereZap, rascTr, avisosZap, faltaAviso, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone, anexaZap, tiraAnexo, trocaEmo, semCita, corrigeZap, poeEmo } from './zap.js?v=13';
+import { lerPublicacoes, lerProcesso } from './djen.js?v=14';
+import { chaveRadar, listaTribunais, listaVaras, lerVara, previa, FASES } from './radar.js?v=14';
+import { ligaZap, papelZap, atendeZap, transfereZap, rascTr, avisosZap, faltaAviso, saiZap, rodaZap, telaZap, novasZap, atual, abreZap, rascunho, enviaZap, apagaZap, midiaZap, desceZap, fone, anexaZap, tiraAnexo, trocaEmo, semCita, corrigeZap, poeEmo } from './zap.js?v=14';
 
 // Identificadores públicos do projeto (não são senha; quem protege os dados é a regra do Firestore).
 const app = initializeApp({
@@ -285,7 +285,7 @@ const foco = () => { des(); const t = $('#zt'); if (t) { t.focus(); t.setSelecti
 const anexa = a => anexaZap(a).then(foco).catch(e => aviso(e.message));
 document.addEventListener('keydown', ev => { if (ev.target.id === 'zt' && ev.key === 'Enter' && !ev.shiftKey && !ev.isComposing) { ev.preventDefault(); if (!ev.repeat) ev.target.form.requestSubmit(); } });
 document.addEventListener('paste', ev => { const a = ev.target.id === 'zt' && ev.clipboardData.files[0]; if (a) { ev.preventDefault(); anexa(a); } });
-document.addEventListener('change', ev => { if (ev.target.id === 'zarq' && ev.target.files[0]) anexa(ev.target.files[0]); });
+document.addEventListener('change', ev => { if (ev.target.id === 'zat') { const c = atual(); if (c) atendeZap(c.fone, ev.target.value, naZap).then(() => { des(); aviso('Atendente salvo'); }).catch(e => { des(); aviso(e.message); }); return; } if (ev.target.id === 'zarq' && ev.target.files[0]) anexa(ev.target.files[0]); });
 function des() {
   const on = !!user && pronta(); $('#login').hidden = !!user; $('#app').hidden = !on; if (!on) return;
   const a = document.activeElement, id = a && a.id, ps = id && (a.type === 'search' || id === 'zt') ? a.selectionStart : null, fx = $('.fun')?.scrollLeft || 0;

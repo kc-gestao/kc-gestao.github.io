@@ -105,6 +105,11 @@ async function api(req, env, url, { email, papel }) {
     if (!c) return js({ erro: 'Conversa não encontrada.' }, 404);
     if (rota === 'lida') { await db.prepare('UPDATE conv SET novas=0 WHERE fone=?').bind(fone).run(); return js({ ok: 1 }); }
     if (rota === 'apagar' && papel !== 'geral') return js({ erro: 'Só o acesso geral pode apagar conversas.' }, 403);
+    if (rota === 'atende') {
+      if (papel !== 'geral') return js({ erro: 'Só o acesso geral pode escolher o atendente.' }, 403);
+      const a = String(o.atende || '').toLowerCase(); if (a && !usuarios(env).some(x => x.email === a)) return js({ erro: 'Usuário não encontrado.' }, 400);
+      await db.prepare('UPDATE conv SET atende=? WHERE fone=?').bind(a || null, fone).run(); return js({ ok: 1 });
+    }
     if (rota === 'transferir') {
       const para = String(o.para || '').toLowerCase(), obs = String(o.obs || '').trim().slice(0, 1000), de = email.toLowerCase(), ts = Date.now();
       if (!usuarios(env).some(x => x.email === para)) return js({ erro: 'Escolha para quem transferir.' }, 400);
